@@ -17,7 +17,7 @@ import re
 import subprocess
 import tempfile
 
-from pkiutil import OPENSSL, inspect_cert, split_pem
+from .pkiutil import OPENSSL, inspect_cert, split_pem
 
 FAKE_SIGNATURE_CLAIMS = [
     "digitally signed", "this message is signed", "verified sender",

@@ -13,7 +13,7 @@ domain. It says nothing about the visible From (that is DMARC alignment).
 import ipaddress
 import re
 
-from dnsdata import DNSTempError
+from .dnsdata import DNSTempError
 
 
 class _PermError(Exception):

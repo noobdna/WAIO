@@ -210,8 +210,8 @@ jobs:
       - name: "BOZE suites (tests/boze_mvp_core_test.sh: audit log + U1 loopback LLM client + U3 ssh-keygen signed approval gate + U4 job executor; temp dirs, 127.0.0.1 stub server, throwaway keys, no network)"
         run: ./tests/boze_mvp_core_test.sh
 
-      - name: "MAIL GUARD monitor + intelligence suites (tests/mail_guard_monitor_test.sh: .eml analyzer, local SPF/DKIM/DMARC incl. RFC 8463 vector, throwaway S/MIME CA; synthetic fixtures, temp dirs, sockets disabled, no network)"
-        run: ./tests/mail_guard_monitor_test.sh
+      - name: "MAIL GUARD offline analyzer + intelligence suites (tests/mail_guard_offline_test.sh: .eml/.emlx analyzer, local SPF/DKIM/DMARC incl. RFC 8463 vector, throwaway S/MIME CA, BOZE-chained audit store incl. concurrent writers; synthetic fixtures, temp dirs, sockets disabled, no network)"
+        run: ./tests/mail_guard_offline_test.sh
 
       - name: "PQC readiness suite (tests/pqc_readiness_test.sh: classification, collectors on throwaway keys/certs, assessment, roadmap; optional loopback-only TLS probe, no network)"
         run: ./tests/pqc_readiness_test.sh

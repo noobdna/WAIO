@@ -11,7 +11,7 @@ fetches https://mta-sts.<domain>/.well-known/mta-sts.txt itself.
 
 import re
 
-from dnsdata import DNSTempError
+from .dnsdata import DNSTempError
 
 _TLS_VER_RE = re.compile(r"(?i)\b(?:version=|using\s+)?(TLS\s?v?1(?:\.[0-3])?|SSLv[23])\b")
 _WITH_RE = re.compile(r"(?i)\bwith\s+(E?SMTPS?A?|UTF8SMTPS?A?|LMTPS?A?|HTTPS?|local)\b")

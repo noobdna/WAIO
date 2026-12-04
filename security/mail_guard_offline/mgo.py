@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
-"""MAIL GUARD monitor CLI (WAIO-MG-001). MONITOR ONLY.
+"""MAIL GUARD offline analyzer CLI (WAIO-MG-001). MONITOR ONLY.
 
-  mgm.py scan   <file.eml|dir> --audit-log LOG [--config CFG] [--no-redact]
-  mgm.py list   --audit-log LOG
-  mgm.py report --audit-log LOG [--out report.md]
-  mgm.py verify --audit-log LOG
-  mgm.py scan ... --intel [--dns-snapshot SNAP.json]   (local SPF/DKIM/DMARC)
-  mgm.py dns-check --snapshot SNAP --domain D [--selectors a,b] [--policy-file P]
-  mgm.py dns-diff BASE.json NEW.json
-  mgm.py dns-collect --domain D --out SNAP.json   (OPERATOR ONLY: live dig queries)
+  mgo.py scan   <file.eml|file.emlx|dir> --audit-log LOG [--config CFG] [--no-redact]
+  mgo.py list   --audit-log LOG [--legacy]
+  mgo.py report --audit-log LOG [--out report.md] [--legacy]
+  mgo.py verify --audit-log LOG [--legacy]
+  mgo.py scan ... --intel [--dns-snapshot SNAP.json]   (local SPF/DKIM/DMARC)
+  mgo.py dns-check --snapshot SNAP --domain D [--selectors a,b] [--policy-file P]
+  mgo.py dns-diff BASE.json NEW.json
+  mgo.py dns-collect --domain D --out SNAP.json   (OPERATOR ONLY: live dig queries)
+
+The audit log is the BOZE hash chain (boze/audit/auditlog.py) plus a
+reports sidecar; see auditstore.py. --legacy reads a v0.1
+(mail_guard_monitor) log read-only; nothing ever writes that format.
 
 Reads input read-only; writes only the audit log / report paths given.
 Never deletes, moves, quarantines or forwards mail; no network access.
@@ -21,8 +25,20 @@ import json
 import os
 import sys
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import mgm_lib  # noqa: E402
+# Import this directory as the package "mail_guard_offline". The security/
+# directory is APPENDED to sys.path, so no name in it can shadow an installed
+# module; the identity check refuses a same-named package from elsewhere.
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_SECURITY = os.path.dirname(_HERE)
+if _SECURITY not in sys.path:
+    sys.path.append(_SECURITY)
+import mail_guard_offline  # noqa: E402
+
+if os.path.dirname(os.path.abspath(mail_guard_offline.__file__)) != _HERE:
+    sys.exit("refused: mail_guard_offline resolved to %s, not %s" % (mail_guard_offline.__file__, _HERE))
+from mail_guard_offline import mgm_lib  # noqa: E402
+
+INPUT_SUFFIXES = (".eml", ".emlx")
 
 
 def _iter_inputs(target):
@@ -30,7 +46,7 @@ def _iter_inputs(target):
         for root, dirs, files in os.walk(target):
             dirs.sort()
             for n in sorted(files):
-                if n.lower().endswith(".eml"):
+                if n.lower().endswith(INPUT_SUFFIXES):
                     yield os.path.join(root, n)
     else:
         yield target
@@ -59,36 +75,39 @@ def cmd_scan(a):
         print("refused: audit log must not be written inside the input "
               "directory (inputs are read-only)", file=sys.stderr)
         return 3
-    log = mgm_lib.AuditLog(a.audit_log)
+    from mail_guard_offline import auditstore
     resolver = None
     if a.dns_snapshot:
-        import dnsdata
+        from mail_guard_offline import dnsdata
         resolver = dnsdata.StaticResolver.from_file(a.dns_snapshot)
     n = 0
     for path in _iter_inputs(a.target):
         try:
             if a.intel or resolver is not None:
-                import intel
-                with open(path, "rb") as fh:
-                    raw = fh.read(mgm_lib.MAX_EML_BYTES + 1)
+                from mail_guard_offline import intel
+                raw = mgm_lib.read_message(path, mgm_lib.MAX_EML_BYTES + 1)
                 rep = intel.analyze(raw, cfg, resolver, source_name=os.path.basename(path))
             else:
                 rep = mgm_lib.analyze_file(path, cfg)
         except Exception as e:  # keep going; record the failure
             rep = mgm_lib._finish(
-                {"tool": "mail_guard_monitor", "version": mgm_lib.VERSION,
+                {"tool": "mail_guard_offline", "version": mgm_lib.VERSION,
                  "mode": "MONITOR_ONLY", "action_taken": "none",
                  "crypto_verified": False, "source": os.path.basename(path)},
                 _err(type(e).__name__), {})
         if not a.no_redact:
             rep = mgm_lib.redact_report(rep)
-        rec = log.append(rep)
+        try:
+            rec = auditstore.append(a.audit_log, rep)
+        except auditstore.StoreError as e:
+            print("refused: audit log: %s" % e, file=sys.stderr)
+            return 2
         n += 1
         if not a.quiet:
             print("%d\t%s\t%s\t%s" % (rec["seq"], rep["verdict"],
                                       rep["severity"], rep.get("source")))
     if n == 0:
-        print("no .eml files found", file=sys.stderr)
+        print("no .eml/.emlx files found", file=sys.stderr)
         return 1
     return 0
 
@@ -106,13 +125,12 @@ def _load(path):
 
 
 def cmd_dns_check(a):
-    import dnswatch
+    from mail_guard_offline import dnswatch
     snap = _load(a.snapshot)
     out = {"domain": a.domain, "posture": dnswatch.posture(
         snap, a.domain, [x for x in (a.selectors or "").split(",") if x])}
     if a.policy_file or "_mta-sts." + a.domain in snap.get("txt", {}):
-        import dnsdata
-        import transport
+        from mail_guard_offline import dnsdata, transport
         pol = None
         if a.policy_file:
             with open(a.policy_file, encoding="utf-8") as fh:
@@ -124,7 +142,7 @@ def cmd_dns_check(a):
 
 
 def cmd_dns_diff(a):
-    import dnswatch
+    from mail_guard_offline import dnswatch
     ch = dnswatch.diff_snapshots(_load(a.base), _load(a.new))
     print(json.dumps(ch, ensure_ascii=False, indent=1))
     return 4 if any(c["severity"] in ("critical", "high") for c in ch) else 0
@@ -132,7 +150,7 @@ def cmd_dns_diff(a):
 
 def cmd_dns_collect(a):
     """Operator-invoked, read-only DNS queries via dig. Writes a snapshot."""
-    import dnswatch
+    from mail_guard_offline import dnswatch
     if os.path.exists(a.out):
         print("refused: %s exists (snapshots are never overwritten)" % a.out, file=sys.stderr)
         return 3
@@ -144,15 +162,26 @@ def cmd_dns_collect(a):
     return 0
 
 
+def _read_log(a):
+    """(records, ok, problem) from the store, or from a v0.1 log with --legacy."""
+    if a.legacy:
+        log = mgm_lib.LegacyAuditLog(a.audit_log)
+        ok, bad = log.verify()
+        return log.read(), ok, (None if ok else "chain BROKEN at seq %s" % bad)
+    from mail_guard_offline import auditstore
+    records, errors = auditstore.read(a.audit_log)
+    return records, not errors, "; ".join(errors) or None
+
+
 def cmd_list(a):
-    print(mgm_lib.render_list(mgm_lib.AuditLog(a.audit_log).read()))
+    records, _, _ = _read_log(a)
+    print(mgm_lib.render_list(records))
     return 0
 
 
 def cmd_report(a):
-    log = mgm_lib.AuditLog(a.audit_log)
-    ok, _ = log.verify()
-    md = mgm_lib.render_markdown(log.read(), ok)
+    records, ok, _ = _read_log(a)
+    md = mgm_lib.render_markdown(records, ok)
     if a.out:
         with open(a.out, "w", encoding="utf-8") as fh:
             fh.write(md)
@@ -162,13 +191,16 @@ def cmd_report(a):
 
 
 def cmd_verify(a):
-    ok, bad = mgm_lib.AuditLog(a.audit_log).verify()
-    print("chain OK" if ok else "chain BROKEN at seq %s" % bad)
+    records, ok, problem = _read_log(a)
+    if ok:
+        print("chain OK (%d records%s)" % (len(records), ", legacy v0.1" if a.legacy else ""))
+    else:
+        print("chain BROKEN: %s" % problem)
     return 0 if ok else 2
 
 
 def main(argv=None):
-    p = argparse.ArgumentParser(prog="mgm.py", description=__doc__,
+    p = argparse.ArgumentParser(prog="mgo.py", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("scan")
@@ -198,6 +230,8 @@ def main(argv=None):
     for name in ("list", "report", "verify"):
         q = sub.add_parser(name)
         q.add_argument("--audit-log", required=True)
+        q.add_argument("--legacy", action="store_true",
+                       help="read a v0.1 (mail_guard_monitor) log, read-only")
         if name == "report":
             q.add_argument("--out")
     a = p.parse_args(argv)

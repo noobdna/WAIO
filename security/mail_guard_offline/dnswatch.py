@@ -7,7 +7,7 @@ review, not proof of compromise.
 
 `collect_dig` builds a snapshot by running `dig` (read-only DNS queries).
 It is NEVER called by the analyzer or the tests; an operator must run it
-explicitly (`mgm.py dns-collect`).
+explicitly (`mgo.py dns-collect`).
 """
 
 import base64
@@ -15,9 +15,9 @@ import re
 import shutil
 import subprocess
 
-from crypto_prims import DERError, parse_rsa_public_key
-from dkim import parse_tags
-from dmarc import parse_record
+from .crypto_prims import DERError, parse_rsa_public_key
+from .dkim import parse_tags
+from .dmarc import parse_record
 
 
 def _txts(snap, name):
@@ -41,7 +41,7 @@ def posture(snap, domain, selectors=()):
         if re.search(r"(?i)\bptr\b", spf[0]):
             f.append(("spf_ptr", "low", "SPF uses deprecated ptr"))
     dm = [r for r in (parse_record(t) for t in _txts(snap, "_dmarc." + domain)) if r]
-    from mgm_lib import org_domain
+    from .mgm_lib import org_domain
     org = org_domain(domain)
     if not dm and org != domain:
         dm = [r for r in (parse_record(t) for t in _txts(snap, "_dmarc." + org)) if r]
@@ -168,7 +168,7 @@ def collect_dig(domain, selectors=(), server=None, timeout=5):
     dig = shutil.which("dig")
     if not dig:
         raise RuntimeError("dig not found")
-    from mgm_lib import org_domain
+    from .mgm_lib import org_domain
     org = org_domain(domain)
     names = {"txt": [domain, "_dmarc." + domain, "_mta-sts." + domain] +
              (["_dmarc." + org] if org != domain else []) + [

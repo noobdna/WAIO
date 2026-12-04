@@ -204,11 +204,41 @@ class TestProbe(unittest.TestCase):
             self.assertEqual(r, "VERIFIED")
 
 
+class TestIntegrationAuditFixes(unittest.TestCase):
+    """Integration audit IA-4 (version parsing) and IA-6 (probe timeout)."""
+
+    def test_tls_lib_version_parsing(self):
+        cases = [("LibreSSL 3.3.6", False), ("OpenSSL 3.0.13 30 Jan 2024", False),
+                 ("OpenSSL 3.4.1 11 Feb 2025", False), ("OpenSSL 3.5.0 8 Apr 2025", True),
+                 ("OpenSSL 3.6.0 1 Oct 2025", True), ("OpenSSL 3.10.1 1 Jan 2030", True),
+                 ("OpenSSL 4.0.0 1 Jan 2031", True), ("", False), ("BoringSSL", False)]
+        for v, want in cases:
+            got, note = P.tls_lib_pq_capable(v)
+            self.assertIs(got, want, v)
+            self.assertTrue(note, v)
+        self.assertIn("UNVERIFIED", P.tls_lib_pq_capable("LibreSSL 4.1.0")[1])
+
+    def test_probe_timeout_is_inconclusive_not_a_crash(self):
+        if not shutil.which("openssl") or not os.path.exists("/usr/bin/openssl"):
+            self.skipTest("openssl not available")
+        d = tempfile.mkdtemp(dir=T)
+        fake = os.path.join(d, "node")
+        with open(fake, "w") as fh:
+            fh.write("#!/bin/sh\nsleep 5\n")
+        os.chmod(fake, 0o700)
+        old = P.PROBE_TIMEOUT
+        P.PROBE_TIMEOUT = 0.5
+        try:
+            self.assertEqual(P.probe_node_pq_tls(fake, d), "INCONCLUSIVE")
+        finally:
+            P.PROBE_TIMEOUT = old
+
+
 class TestReviewFixesPR243(unittest.TestCase):
     """Regression tests for the PR #243 review (findings 3, 4, 9)."""
 
     def test_R3_pq_signature_families_are_not_dsa(self):
-        import pkiutil
+        from mail_guard_offline import pkiutil
         self.assertEqual(pkiutil.key_family("ML-DSA-65"), "ml-dsa")
         self.assertEqual(pkiutil.key_family("SLH-DSA-SHA2-128s"), "slh-dsa")
         self.assertEqual(pkiutil.key_family("DSA"), "dsa")
