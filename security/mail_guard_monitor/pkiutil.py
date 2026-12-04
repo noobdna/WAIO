@@ -69,7 +69,8 @@ def inspect_cert(pem, now=None):
     emails = set(re.findall(r"email:([^\s,]+)", t))
     emails |= set(re.findall(r"emailAddress\s*=\s*([^,/\s]+)", info["subject"] or ""))
     for line in t.splitlines():
-        if "@" in line and re.fullmatch(r"\s*[^\s@]+@[^\s@]+\s*", line):
+        # a bare address on its own line (no "email:" / "DirName:" prefix)
+        if "@" in line and re.fullmatch(r"\s*[^\s@:]+@[^\s@:]+\s*", line):
             emails.add(line.strip())
     info["emails"] = sorted(e.lower() for e in emails)
     if info["not_after"]:
@@ -90,12 +91,13 @@ def key_family(pka):
         return "ed448"
     if "id-ecpublickey" in p or p.startswith("ec"):
         return "ec"
-    if "dsa" in p:
-        return "dsa"
+    # PQ names contain "dsa": test them before classical DSA.
     if "ml-dsa" in p or "mldsa" in p:
         return "ml-dsa"
     if "slh-dsa" in p or "slhdsa" in p:
         return "slh-dsa"
+    if "dsa" in p:
+        return "dsa"
     return p or "unknown"
 
 

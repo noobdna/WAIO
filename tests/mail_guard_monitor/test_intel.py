@@ -666,6 +666,97 @@ class TestFuzzIntel(unittest.TestCase):
             json.dumps(intel.analyze(bytes(b), CFG, R))
 
 
+class TestReviewFixesPR243(unittest.TestCase):
+    """Regression tests for the PR #243 review (findings 1, 2, 5, 6, 7, 8)."""
+
+    def test_R1_truncated_pgp_packet_does_not_crash_the_report(self):
+        for g in (b"\xc2", b"\xc2\x05\x04", b"\x88", b"\xc2\xff"):
+            self.assertIn("error", sigparts.parse_pgp_signature(g), g)
+        full = pgp_sig_packet()
+        for n in range(len(full)):  # every truncation: a dict, never an exception
+            self.assertIsInstance(sigparts.parse_pgp_signature(full[:n]), dict)
+        arm = base64.b64encode(b"\xc2").decode()
+        body = ("Click https://login.example.net@203.0.113.9/x\r\n-----BEGIN PGP SIGNED MESSAGE-----\r\n"
+                "Hash: SHA256\r\n\r\nx\r\n-----BEGIN PGP SIGNATURE-----\r\n\r\n%s\r\n"
+                "-----END PGP SIGNATURE-----\r\n" % arm).encode()
+        r = intel.analyze(build(BASE_H, body, None, [rcv("192.0.2.10")]), CFG, None)
+        self.assertNotIn("analyzer_error", ids(r))
+        self.assertIn("url_userinfo", ids(r))  # other findings survive
+
+    def test_R2_extra_certificate_in_bag_does_not_vouch_for_from(self):
+        self.assertIs(SMIME_OK, True)
+        ext = os.path.join(T, "bob.cnf")
+        with open(ext, "w") as fh:
+            fh.write("[req]\ndistinguished_name=dn\n[dn]\n[leaf]\nbasicConstraints=CA:FALSE\n"
+                     "keyUsage=digitalSignature\nextendedKeyUsage=emailProtection\n"
+                     "subjectAltName=email:bob@example.com\n")
+        sh([OPENSSL, "req", "-new", "-newkey", "rsa:2048", "-nodes", "-keyout", "bob.key", "-out", "bob.csr",
+            "-subj", "/CN=Bob/emailAddress=bob@example.com", "-config", ext])
+        sh([OPENSSL, "x509", "-req", "-in", "bob.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial",
+            "-out", "bob.pem", "-days", "30", "-extfile", ext, "-extensions", "leaf"])
+        with open(os.path.join(T, "content.txt"), "wb") as fh:
+            fh.write(b"Wire the money today.\r\n")
+        # signed by alice, with bob's (unrelated) certificate added to the bag
+        signed = sh([OPENSSL, "smime", "-sign", "-in", "content.txt", "-signer", "alice.pem",
+                     "-inkey", "alice.key", "-certfile", "bob.pem", "-text"])
+        hdr = (b"From: Bob <bob@example.com>\r\nTo: user@example.org\r\nSubject: s\r\n"
+               b"Date: Thu, 03 Dec 2026 10:00:00 +0900\r\nMessage-ID: <b@example.com>\r\n")
+        raw = rcv("192.0.2.10").encode() + b"\r\n" + hdr + dkim.to_crlf(signed)
+        r = intel.analyze(raw, dict(CFG, smime_ca_file=os.path.join(T, "ca.pem")), None)
+        sm = r["details"]["signatures"]["smime"]
+        self.assertEqual(sm["signature"], "pass")
+        self.assertEqual([s["emails"] for s in sm["signers"]], [["alice@example.com"]])  # bob not counted
+        self.assertGreaterEqual(sm["bag_certificates"], 2)
+        self.assertIn("smime_signer_from_mismatch", ids(r))
+
+    def test_R5_helo_literal_is_not_the_peer_ip(self):
+        import mgm_lib
+        p = mgm_lib.parse_received("from [10.0.0.5] (evil.example [198.51.100.7]) by mx.cloudflare.net; "
+                                   "Thu, 03 Dec 2026 01:00:05 +0000")
+        self.assertEqual((p["ips"][0], p["peer_ips"], p["helo_ip"]), ("198.51.100.7", ["198.51.100.7"], "10.0.0.5"))
+        top = "Received: from [192.0.2.10] (evil.example [198.51.100.7]) by %s with ESMTPS id 1; " \
+              "Thu, 03 Dec 2026 01:00:05 +0000" % MX
+        h = ["Return-Path: <b@example.com>"] + BASE_H
+        r = run(build(h, BODY, None, [top]))
+        self.assertEqual(r["details"]["local_auth"]["envelope"]["ip"], "198.51.100.7")
+        self.assertIn("local_spf_fail", ids(r))  # 198.51.100.7 is not in example.com's SPF
+        r2 = run(build(BASE_H, BODY, None, [top.replace("[192.0.2.10]", "[10.0.0.5]").replace(
+            "198.51.100.7", "192.0.2.10")]))
+        self.assertNotIn("boundary_ip_not_public", ids(r2))  # private HELO literal, public peer
+
+    def test_R6_trusted_ar_without_any_received_is_not_trusted(self):
+        h = BASE_H + ["Authentication-Results: %s; spf=pass smtp.mailfrom=bank.example; dkim=pass "
+                      "header.d=bank.example; dmarc=pass header.from=bank.example" % MX]
+        h[0] = "From: Bank <alerts@bank.example>"
+        r = intel.analyze(build(h, BODY), CFG, None)
+        self.assertIn("forged_auth_results", ids(r))
+        self.assertNotEqual(r["details"]["auth"].get("dmarc"), "pass")
+
+    def test_R7_redacted_report_holds_no_mailbox_or_url_path(self):
+        import mgm_lib
+        h = ["From: <>", "To: victim.person@example.org", "Subject: secret subject",
+             "Date: Thu, 03 Dec 2026 10:00:00 +0900", "Message-ID: no-at-sign-msgid",
+             "X-Originating-IP: [198.51.100.44]", "MIME-Version: 1.0", "Content-Type: text/plain; charset=utf-8"]
+        body = b"Reset: https://user:pw@login.example.net/reset?email=victim.person@example.org&t=TOKEN123\r\n" \
+               b"Contact mallory.sender@attacker.test\r\n"
+        rep = mgm_lib.redact_report(intel.analyze(build(h, body, None, [rcv("192.0.2.10")]), CFG, None))
+        dump = json.dumps(rep)
+        for leak in ("victim.person", "mallory.sender", "TOKEN123", "user:pw", "no-at-sign-msgid",
+                     "198.51.100.44", "secret subject"):
+            self.assertNotIn(leak, dump, leak)
+        self.assertIn("login.example.net", dump)  # hosts stay readable for triage
+        self.assertTrue(rep["redacted"])
+
+    def test_R8_tls_boundary_is_our_lowest_hop_not_the_top_one(self):
+        internal = "Received: from mx.cloudflare.net by inbox.mx.cloudflare.net with LMTP id 2; " \
+                   "Thu, 03 Dec 2026 01:00:06 +0000"
+        plain_ext = rcv("192.0.2.10", extra="with SMTP")
+        r = run(build(BASE_H, BODY, None, [internal, plain_ext]))
+        self.assertIn("smtp_no_tls_at_boundary", ids(r))   # the external hop had no TLS
+        r2 = run(build(BASE_H, BODY, None, [internal, rcv("192.0.2.10")]))
+        self.assertNotIn("smtp_no_tls_at_boundary", ids(r2))  # internal LMTP hop is not judged
+
+
 if __name__ == "__main__":
     try:
         unittest.main(verbosity=1)

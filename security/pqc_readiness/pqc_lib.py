@@ -50,6 +50,8 @@ def classify(alg, kind=None, bits=None):
         return Q_WEAK
     if re.search(r"rsa", a) and bits and bits < 2048:
         return Q_WEAK
+    if a in ("ec", "id-ecpublickey", "ecpublickey") or a.startswith("id-ec"):
+        return Q_VULN  # OpenSSL's name for any EC public key (P-256, P-384, ...)
     if re.search(r"rsa|ecdsa|ecdh|ed25519|ed448|x25519|x448|curve25519|diffie-hellman|nistp|secp|prime256|ecc|dh\b|elgamal|eddsa", a):
         return Q_VULN
     if re.search(r"aes(128|-128)|aes128", a):
@@ -120,11 +122,18 @@ def collect_sshd(config_paths, hostkey_glob):
                             directives.setdefault(m.group(1).lower(), []).append(m.group(2))
             except OSError:
                 continue
+    # HostKey values are file paths (the keys themselves are read below via
+    # hostkey_glob), so they are recorded in `directives` but are not items.
+    roles = {"kexalgorithms": "key_exchange", "ciphers": "cipher", "macs": "mac",
+             "hostkeyalgorithms": "signature", "pubkeyacceptedalgorithms": "signature"}
     for k, vals in directives.items():
+        if k not in roles:
+            continue
         for v in vals:
             for alg in v.lstrip("+-^").split(","):
-                items.append({"asset": "sshd_config %s" % k, "role": "key_exchange" if k == "kexalgorithms" else "cipher",
-                              "algorithm": alg, "configured": True})
+                if alg:
+                    items.append({"asset": "sshd_config %s" % k, "role": roles[k],
+                                  "algorithm": alg, "configured": True})
     for pub in sorted(glob.glob(hostkey_glob)):
         info = _keygen_l(pub)
         if info:
@@ -310,7 +319,10 @@ def assess(inventory):
     items = []
     for it in inventory["items"]:
         it = dict(it)
-        it["quantum_status"] = classify(it.get("algorithm"), it.get("role"), it.get("bits"))
+        # certificates: the normalized key family is more reliable than
+        # OpenSSL's raw name ("id-ecPublicKey" says nothing about the curve)
+        alg = it.get("family") if it.get("role") == "certificate" and it.get("family") else it.get("algorithm")
+        it["quantum_status"] = classify(alg, it.get("role"), it.get("bits"))
         if it.get("role") == "library" and "pq_capable" in it:
             it["quantum_status"] = "pq_capable" if it.get("pq_capable") else "not_pq_capable"
         elif it.get("role") == "software":

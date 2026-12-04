@@ -222,10 +222,24 @@ def parse_received(value):
         head, date_part = v, ""
     fm = _RCV_FROM_RE.search(head)
     bm = _RCV_BY_RE.search(head)
-    ips = []
-    for ip in _IP_IN_BRACKETS.findall(head):
-        if is_ip(ip):
-            ips.append(ip)
+    # RFC 5321 4.4: "from <HELO> (<TCP-info>) by ...". The address in the
+    # parenthesised TCP-info is what the receiver saw on the socket; a
+    # bracketed literal outside the parentheses is the HELO the sender chose.
+    peer, other = [], []
+    bpos = bm.start() if bm else len(head)
+    depth = 0
+    seg_start = 0
+    for i, ch in enumerate(head[:bpos] + " "):
+        if ch == "(" or ch == ")" or i == bpos:
+            seg = head[seg_start:i]
+            for ip in _IP_IN_BRACKETS.findall(seg):
+                if is_ip(ip):
+                    (peer if depth > 0 else other).append(ip)
+            seg_start = i + 1
+            depth = max(0, depth + (1 if ch == "(" else -1 if ch == ")" else 0))
+    tail = [ip for ip in _IP_IN_BRACKETS.findall(head[bpos:]) if is_ip(ip)]
+    helo_ip = other[0] if other else None
+    ips = peer + other + tail
     ts = None
     if date_part.strip():
         try:
@@ -236,7 +250,7 @@ def parse_received(value):
             ts = None
     return {"from": (fm.group(1).lower() if fm else ""),
             "by": (bm.group(1).lower().rstrip(".") if bm else ""),
-            "ips": ips, "ts": ts}
+            "ips": ips, "peer_ips": peer, "helo_ip": helo_ip, "ts": ts}
 
 
 _DOC_NETS = [ipaddress.ip_network(n) for n in (
@@ -526,8 +540,9 @@ def _select_trusted_ar(ar_values, received_parsed, cfg):
         # Every hop above must be ours, and our boundary Received (which
         # records the external connection) must be below it. A header the
         # sender wrote sits under our boundary Received -> no `ours` below.
-        ok = all(ours(r["by"]) for r in above) and \
-            (below_ours or not received_parsed)
+        # With no Received at all there is no boundary to sit above, so a
+        # trusted-looking A-R cannot be told apart from one the sender wrote.
+        ok = all(ours(r["by"]) for r in above) and below_ours
         if ok and trusted:
             # Only one header group is ours: a second trusted-id A-R
             # separated from the accepted one by any Received is foreign.
@@ -778,7 +793,7 @@ def analyze_bytes(raw, cfg=None, source_name=None):
     path = []
     for r in received:
         path.append({"from": r["from"][:200], "by": r["by"][:200],
-                     "ips": r["ips"][:4],
+                     "ips": r["ips"][:4], "peer_ips": r.get("peer_ips", [])[:4],
                      "ip_class": [ip_class(i, cfg["allow_documentation_ips"]) for i in r["ips"][:4]],
                      "ts": r["ts"]})
     if not received:
@@ -1061,28 +1076,59 @@ def redact_local(addr):
     return "h:" + sha256_hex(local.encode("utf-8", "replace"))[:12] + "@" + dom
 
 
+_EMAIL_RE = re.compile(r"(?<![A-Za-z0-9._%+=-])([^\s<>()\[\]\\,;:@\"']{1,128})@([A-Za-z0-9.-]+\.[A-Za-z]{2,63})")
+_URL_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]{1,15}://)([^/?#\s\"'<>]*)([^\s\"'<>]*)")
+# keys whose whole value identifies a person or a message -> hashed
+_HASH_KEYS = {"subject", "message_id", "x_originating_ip"}
+# keys whose whole value is free text written by the sender -> dropped
+_DROP_KEYS = {"display", "from_display", "from_raw", "signer_uid", "anchor", "claims",
+              "shown", "shown_as"}
+
+
+def _h(v):
+    return "sha256:" + sha256_hex(str(v).encode("utf-8", "replace"))[:16]
+
+
+def _redact_url(m):
+    scheme, authority, rest = m.group(1), m.group(2), m.group(3)
+    host = authority.rpartition("@")[2]           # drop userinfo
+    return scheme + host + ("/[" + _h(rest) + "]" if rest not in ("", "/") else rest)
+
+
+def _redact_str(v):
+    v = _URL_RE.sub(_redact_url, v)
+    def mail(m):
+        if v[max(0, m.start() - 2):m.start()] == "h:":   # already redacted
+            return m.group(0)
+        return redact_local(m.group(0))
+    return _EMAIL_RE.sub(mail, v)
+
+
+def _redact_walk(obj, key=None):
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            if k in _HASH_KEYS and v:
+                out[k] = _h(v) if not isinstance(v, list) else [_h(x) for x in v]
+            elif k in _DROP_KEYS and v:
+                out[k] = "[redacted]"
+            else:
+                out[k] = _redact_walk(v, k)
+        return out
+    if isinstance(obj, list):
+        return [_redact_walk(x, key) for x in obj]
+    if isinstance(obj, str):
+        return _redact_str(obj)
+    return obj
+
+
 def redact_report(rep):
-    """Hash mailbox local parts and drop subject text (privacy for real mail)."""
-    r = json.loads(json.dumps(rep))
-    h = r.get("details", {}).get("headers")
-    if h:
-        h["from"] = redact_local(h.get("from"))
-        h["from_display"] = "[redacted]" if h.get("from_display") else ""
-        h["reply_to"] = [redact_local(a) for a in h.get("reply_to", [])]
-        h["sender"] = [redact_local(a) for a in h.get("sender", [])]
-        if h.get("message_id"):
-            h["message_id"] = "sha256:" + sha256_hex(h["message_id"].encode())[:16]
-        if h.get("subject"):
-            h["subject"] = "sha256:" + sha256_hex(h["subject"].encode())[:16]
-    a = r.get("details", {}).get("auth")
-    if a and a.get("spf_mailfrom"):
-        a["spf_mailfrom"] = redact_local(a["spf_mailfrom"])
-    for it in r.get("findings", []):
-        ev = it.get("evidence", {})
-        if "display" in ev:
-            ev["display"] = "[redacted]"
-        if "mailfrom" in ev and ev["mailfrom"]:
-            ev["mailfrom"] = redact_local(ev["mailfrom"])
+    """Privacy for real mail: every mailbox local part in any field is hashed,
+    URL userinfo is dropped and URL paths/queries (which often carry the
+    recipient address or a token) are hashed, subject / Message-ID /
+    X-Originating-IP are hashed, and sender-written free text is dropped.
+    Domains, hostnames and result values stay readable for triage."""
+    r = _redact_walk(json.loads(json.dumps(rep)))
     r["redacted"] = True
     return r
 

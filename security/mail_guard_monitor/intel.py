@@ -21,16 +21,23 @@ from dnsdata import NoResolver
 INTEL_VERSION = "0.2.0"
 
 
-def _boundary_hop(details, cfg):
+def _boundary_index(details, cfg):
+    """Index (newest-first) of our boundary Received: the lowest hop of the
+    unbroken run of our own hops at the top. None if the top hop is not ours."""
     suffixes = [s.lower() for s in cfg["trusted_receiver_suffixes"]]
-    boundary = None
-    for hop in details.get("received_path", []):
+    idx = None
+    for i, hop in enumerate(details.get("received_path", [])):
         by = hop.get("by", "")
         if any(by == s or by.endswith("." + s) for s in suffixes):
-            boundary = hop
+            idx = i
         else:
             break
-    return boundary
+    return idx
+
+
+def _boundary_hop(details, cfg):
+    idx = _boundary_index(details, cfg)
+    return None if idx is None else details["received_path"][idx]
 
 
 def analyze(raw, cfg=None, resolver=None, envelope=None, source_name=None, now=None):
@@ -53,8 +60,10 @@ def analyze(raw, cfg=None, resolver=None, envelope=None, source_name=None, now=N
     env = dict(envelope or {})
     hop = _boundary_hop(details, full_cfg)
     if "ip" not in env and hop and hop.get("ips"):
+        # parse_received puts the TCP peer address first, the HELO literal after
         env["ip"] = hop["ips"][0]
-        env["ip_source"] = "boundary Received header"
+        env["ip_source"] = "boundary Received header" + (
+            "" if hop.get("peer_ips") else " (no TCP-info; HELO literal)")
     if "helo" not in env and hop:
         env["helo"] = hop.get("from", "")
     if "mail_from" not in env:
@@ -128,7 +137,9 @@ def analyze(raw, cfg=None, resolver=None, envelope=None, source_name=None, now=N
     rcv = mgm_lib.header_values(msg, "Received")
     hops = transport.received_tls(rcv)
     details["transport"] = hops[:20]
-    bidx = 0
+    bidx = _boundary_index(details, full_cfg)
+    if bidx is None:
+        bidx = -1  # no own boundary hop: judge no hop as "the hop into our MX"
     for fid, sev, reason, ev in transport.tls_findings(hops, bidx):
         f.add(fid, sev, reason, **ev)
 

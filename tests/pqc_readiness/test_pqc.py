@@ -204,6 +204,38 @@ class TestProbe(unittest.TestCase):
             self.assertEqual(r, "VERIFIED")
 
 
+class TestReviewFixesPR243(unittest.TestCase):
+    """Regression tests for the PR #243 review (findings 3, 4, 9)."""
+
+    def test_R3_pq_signature_families_are_not_dsa(self):
+        import pkiutil
+        self.assertEqual(pkiutil.key_family("ML-DSA-65"), "ml-dsa")
+        self.assertEqual(pkiutil.key_family("SLH-DSA-SHA2-128s"), "slh-dsa")
+        self.assertEqual(pkiutil.key_family("DSA"), "dsa")
+        info = {"family": "ml-dsa", "expired": False, "days_left": 300, "key_bits": None,
+                "signature_algorithm": "ML-DSA-65"}
+        self.assertEqual(pkiutil.cert_findings(info), [])
+
+    def test_R4_ecdsa_certificate_counts_as_quantum_vulnerable(self):
+        self.assertEqual(P.classify("id-ecPublicKey"), P.Q_VULN)
+        items = P.collect_certs([os.path.join(T, "good.pem")])
+        self.assertEqual(items[0]["algorithm"], "id-ecPublicKey")
+        assessed, _, _, _ = P.assess({"items": items})
+        self.assertEqual(assessed[0]["quantum_status"], P.Q_VULN)
+
+    def test_R9_sshd_hostkey_paths_are_not_algorithms_and_macs_are_macs(self):
+        cfg = os.path.join(T, "sshd_r9")
+        with open(cfg, "w") as fh:
+            fh.write("HostKey /etc/ssh/ssh_host_rsa_key\nMACs hmac-sha2-256\n"
+                     "HostKeyAlgorithms ssh-ed25519\nKexAlgorithms curve25519-sha256\n")
+        items, directives = P.collect_sshd([cfg], os.path.join(T, "none-*.pub"))
+        self.assertFalse([i for i in items if "/" in i["algorithm"]])
+        self.assertEqual(directives["hostkey"], ["/etc/ssh/ssh_host_rsa_key"])
+        roles = {i["algorithm"]: i["role"] for i in items}
+        self.assertEqual(roles, {"hmac-sha2-256": "mac", "ssh-ed25519": "signature",
+                                 "curve25519-sha256": "key_exchange"})
+
+
 if __name__ == "__main__":
     try:
         unittest.main(verbosity=1)

@@ -12,8 +12,10 @@ signed the message. It is never treated as proof of safety.
 """
 
 import base64
+import os
 import re
 import subprocess
+import tempfile
 
 from pkiutil import OPENSSL, inspect_cert, split_pem
 
@@ -75,11 +77,27 @@ def smime_verify(raw, ca_file=None):
                 except ValueError:
                     pass
     res["signers"] = certs
-    rc, _, err = _openssl(["smime", "-verify", "-noverify", "-out", "/dev/null"], raw)
-    res["signature"] = "pass" if rc == 0 else "fail"
-    if rc != 0:
-        res["detail"] = err.decode("utf-8", "replace").splitlines()[0:1]
-        return res
+    res["actual_signers"] = []
+    with tempfile.TemporaryDirectory(prefix="mgm-smime-") as td:
+        signer_pem = os.path.join(td, "signer.pem")
+        rc, _, err = _openssl(["smime", "-verify", "-noverify", "-signer", signer_pem,
+                               "-out", "/dev/null"], raw)
+        res["signature"] = "pass" if rc == 0 else "fail"
+        if rc != 0:
+            res["detail"] = err.decode("utf-8", "replace").splitlines()[0:1]
+            return res
+        # -signer writes only the certificate(s) that produced a verified
+        # SignerInfo, not the whole certificate bag in the PKCS#7.
+        try:
+            with open(signer_pem, "rb") as fh:
+                spem = fh.read()
+        except OSError:
+            spem = b""
+        for c in split_pem(spem):
+            try:
+                res["actual_signers"].append(inspect_cert(c))
+            except ValueError:
+                pass
     if ca_file:
         rc, _, err = _openssl(["smime", "-verify", "-CAfile", ca_file, "-purpose", "smimesign",
                                "-out", "/dev/null"], raw)
@@ -122,11 +140,22 @@ def _dearmor(blob):
 
 
 def parse_pgp_signature(blob):
-    """Parse the first signature packet (v4/v6). Structural only."""
+    """Parse the first signature packet (v4/v6). Structural only.
+
+    Never raises: the blob is attacker-controlled, and an exception here would
+    replace the whole message report with `analyzer_error`.
+    """
     try:
         d = _dearmor(blob)
     except (ValueError, base64.binascii.Error):
         return {"error": "armor"}
+    try:
+        return _parse_pgp_packet(d)
+    except (IndexError, ValueError, OverflowError):
+        return {"error": "truncated or malformed packet"}
+
+
+def _parse_pgp_packet(d):
     if not d or not d[0] & 0x80:
         return {"error": "not a packet"}
     tag_byte = d[0]
@@ -223,15 +252,22 @@ def findings(msg, raw, from_addr, body_text, cfg):
                                          "family": s["family"], "key_bits": s["key_bits"],
                                          "expired": s["expired"], "self_signed": s["self_signed"],
                                          "signature_algorithm": s["signature_algorithm"]}
-                                        for s in v["signers"] if not s["is_ca"]]}
+                                        for s in v.get("actual_signers") or []],
+                            "bag_certificates": len(v["signers"])}
         if v["signature"] != "pass":
             f.append(("smime_signature_invalid", "high",
                       "S/MIME signature does not verify (content altered or forged)",
                       {"detail": v["detail"]}))
         else:
-            leaf = [s for s in v["signers"] if not s["is_ca"]] or v["signers"]
+            # Identity comes from the certificate that actually signed, never
+            # from other certificates an attacker can add to the bag.
+            leaf = v.get("actual_signers") or []
             emails = sorted({e for s in leaf for e in s["emails"]})
-            if fa and emails and fa not in emails:
+            if not leaf:
+                f.append(("smime_signer_unidentified", "medium",
+                          "signature verifies but the signing certificate could not be "
+                          "identified; signer identity unknown", {}))
+            elif fa and fa not in emails:
                 f.append(("smime_signer_from_mismatch", "high",
                           "valid S/MIME signature by a certificate whose address is "
                           "not the From address", {"cert_emails": emails[:5]}))

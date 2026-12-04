@@ -27,7 +27,7 @@ mgm.py verify --audit-log LOG          # exit 2 if the hash chain is broken
 | 6 | Path / IP | `boundary_ip_not_public`, `received_time_reversal`, `too_many_hops`, `helo_is_ip_literal`, `no_received` |
 | 7 | URLs | `url_userinfo`, `url_ip_literal` (incl. integer IPs), `url_obfuscated_slashes`, `url_punycode`, `url_shortener`, `url_brand_impersonation`, `url_anchor_mismatch`, `url_script_scheme` |
 | 7b | Content | `attachment_dangerous`, `attachment_double_extension`, `attachment_rtlo`, `credential_lure_with_risk`, `bec_payment_request` |
-| 8 | Audit log | JSONL, mode 0600, sha256 hash chain (`verify`), secret scrubbing; by default mailbox local parts, subject and Message-ID are hashed (`--no-redact` is for synthetic data only) |
+| 8 | Audit log | JSONL, mode 0600, sha256 hash chain (`verify`), secret scrubbing; by default every mailbox local part in any field, URL paths/queries, subject, Message-ID and X-Originating-IP are hashed, URL userinfo and sender-written free text (display names, raw From, anchor text) are dropped (`--no-redact` is for synthetic data only) |
 | 9 | Reporting | `list` (table), `report` (Markdown) |
 
 Verdicts: `likely_malicious` / `suspicious` / `review` / `no_issue_detected` /
