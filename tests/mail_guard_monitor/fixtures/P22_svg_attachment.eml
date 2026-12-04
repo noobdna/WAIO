@@ -1,0 +1,27 @@
+Authentication-Results: mx.cloudflare.net;
+	dkim=none header.d= header.s=s1;
+	spf=pass (domain of designates sender) smtp.mailfrom=bounce@evil.test;
+	dmarc=none header.from=evil.test
+Received: from mx.evil.test (mx.evil.test [198.51.100.5])
+	by mx.cloudflare.net with ESMTPS id 4abc;
+	Thu, 03 Dec 2026 01:00:05 +0000
+Return-Path: <fax@evil.test>
+From: Fax <fax@evil.test>
+To: user@example.org
+Subject: Notice
+Date: Thu, 03 Dec 2026 10:00:00 +0900
+Message-ID: <1@example.com>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="BOUNDARY42"
+
+--BOUNDARY42
+Content-Type: text/plain; charset=utf-8
+
+Fax.
+--BOUNDARY42
+Content-Type: image/svg+xml; name="fax.svg"
+Content-Disposition: attachment; filename="fax.svg"
+Content-Transfer-Encoding: base64
+
+PHN2Zz48c2NyaXB0PmxvY2F0aW9uPSJodHRwczovL2V2aWwudGVzdCI8L3NjcmlwdD48L3N2Zz4=
+--BOUNDARY42--

@@ -1,0 +1,20 @@
+Authentication-Results: mx.cloudflare.net;
+	dkim=none header.d= header.s=s1;
+	spf=none (domain of designates sender) smtp.mailfrom=bounce@evil.test;
+	dmarc=fail header.from=example.com
+Received: from mx.evil.test (mx.evil.test [198.51.100.5])
+	by mx.cloudflare.net with ESMTPS id 4abc;
+	Thu, 03 Dec 2026 01:00:05 +0000
+Received: from a.evil.test (a.evil.test [198.51.100.6])
+	by mx.evil.test with ESMTP id 9xyz;
+	Fri, 04 Dec 2026 09:00:00 +0000
+Return-Path: <z@evil.test>
+From: Example <a@example.com>
+To: user@example.org
+Subject: Hi
+Date: Sun, 06 Dec 2026 10:00:00 +0000
+Message-ID: <x@evil.test>
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: 8bit
+
+hello

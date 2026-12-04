@@ -1,0 +1,18 @@
+Received: from attacker.test (attacker.test [198.51.100.66])
+	by mx.cloudflare.net with ESMTPS id 4abc;
+	Thu, 03 Dec 2026 01:00:05 +0000
+Authentication-Results: mx.cloudflare.net;
+	dkim=pass header.d=bank.example header.s=s1;
+	spf=pass (domain of designates sender) smtp.mailfrom=bounce@bank.example;
+	dmarc=pass header.from=bank.example
+Return-Path: <alerts@bank.example>
+From: Bank <alerts@bank.example>
+To: user@example.org
+Subject: Security alert
+Date: Thu, 03 Dec 2026 10:00:00 +0900
+Message-ID: <1@example.com>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: 8bit
+
+Please confirm your password at https://198.51.100.66/bank

@@ -1,0 +1,21 @@
+Authentication-Results: mx.cloudflare.net;
+	dkim=pass header.d=lists.example.org header.s=s1;
+	spf=pass (domain of designates sender) smtp.mailfrom=bounce@lists.example.org;
+	dmarc=fail header.from=example.net
+Received: from lists.example.org (lists.example.org [192.0.2.30])
+	by mx.cloudflare.net with ESMTPS id 4abc;
+	Thu, 03 Dec 2026 01:00:05 +0000
+DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed; d=lists.example.org; s=s1;
+	h=from:to:subject:date; bh=AAAA; b=BBBB
+Return-Path: <dev-bounces@lists.example.org>
+From: Alice <alice@example.net>
+To: user@example.org
+Subject: [dev] weekly notes
+Date: Thu, 03 Dec 2026 10:00:00 +0900
+Message-ID: <1@example.com>
+MIME-Version: 1.0
+List-Id: <dev.lists.example.org>
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: 8bit
+
+Notes at https://wiki.example.org/dev

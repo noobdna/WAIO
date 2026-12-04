@@ -1,0 +1,20 @@
+Authentication-Results: mx.cloudflare.net;
+	dkim=fail header.d=mailer.test header.s=s1;
+	spf=fail (domain of designates sender) smtp.mailfrom=bounce@mailer.test;
+	dmarc=fail header.from=example.com
+Received: from smtp.mailer.test (smtp.mailer.test [198.51.100.40])
+	by mx.cloudflare.net with ESMTPS id 4abc;
+	Thu, 03 Dec 2026 01:00:05 +0000
+DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed; d=mailer.test; s=s1;
+	h=from:to:subject:date; bh=AAAA; b=BBBB
+Return-Path: <bounce@mailer.test>
+From: Example HR <hr@example.com>
+To: user@example.org
+Subject: Salary update
+Date: Thu, 03 Dec 2026 10:00:00 +0900
+Message-ID: <1@example.com>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: 8bit
+
+Open your salary statement: https://hr-portal.mailer.test/s

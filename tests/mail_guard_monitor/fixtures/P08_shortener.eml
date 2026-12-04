@@ -1,0 +1,18 @@
+Authentication-Results: mx.cloudflare.net;
+	dkim=none header.d= header.s=s1;
+	spf=softfail (domain of designates sender) smtp.mailfrom=bounce@evil.test;
+	dmarc=fail header.from=example.com
+Received: from mx.evil.test (mx.evil.test [198.51.100.5])
+	by mx.cloudflare.net with ESMTPS id 4abc;
+	Thu, 03 Dec 2026 01:00:05 +0000
+Return-Path: <q@evil.test>
+From: Example IT <it@example.com>
+To: user@example.org
+Subject: Notice
+Date: Thu, 03 Dec 2026 10:00:00 +0900
+Message-ID: <1@example.com>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: 8bit
+
+Account suspended. Restore: https://bit.ly/3abcDEF
