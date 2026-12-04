@@ -586,26 +586,71 @@ def _parse_dkim_sigs(values):
 def strip_emlx(raw):
     """Apple Mail .emlx = "<byte count>\n" + RFC 822 message + XML plist.
     Return the message bytes; anything else is returned unchanged. (Ported
-    from PR #176's load_message, integration decision D-1 option c.)"""
+    from PR #176's load_message, integration decision D-1 option c.)
+
+    Call this ONLY for input that is known to be .emlx (see read_message):
+    applied to a plain .eml it would truncate a message whose first line is
+    digits (review finding B-2). A count larger than the data is not an
+    .emlx wrapper either, so the input is returned unchanged."""
     first, nl, rest = raw.partition(b"\n")
     count = first.strip()
-    if nl and count.isdigit() and len(count) <= 10:
+    if nl and count.isdigit() and len(count) <= 10 and int(count) <= len(rest):
         return rest[:int(count)]
     return raw
+
+
+def is_emlx(name):
+    return bool(name) and name.lower().endswith(".emlx")
+
+
+def read_message(path, limit=None):
+    """Bytes of the message in `path`: the .emlx wrapper is removed for
+    .emlx files only; every other file is returned exactly as stored."""
+    with open(path, "rb") as fh:
+        raw = fh.read() if limit is None else fh.read(limit)
+    return strip_emlx(raw) if is_emlx(path) else raw
 
 
 _SRS_RE = re.compile(r"(?i)^srs[01][=+-]")
 _CF_ROUTING_RE = re.compile(r"(?i)(^|\.)(cloudflare-email\.net|mx\.cloudflare\.net)$")
 
 
-def forwarding_evidence(received, ar_ids, rp_addr, hv):
+def _trusted_hops(received, cfg):
+    """The contiguous run of Received headers at the top of the message whose
+    `by` host is one of our receiver suffixes (the same rule that finds the
+    boundary hop). Everything below the first foreign hop may be written by
+    the sender."""
+    suffixes = [s.lower() for s in cfg["trusted_receiver_suffixes"]]
+    hops = []
+    for r in received:
+        if any(r["by"] == s or r["by"].endswith("." + s) for s in suffixes):
+            hops.append(r)
+        else:
+            break
+    return hops
+
+
+def forwarding_evidence(received, trusted_ar, all_ar_ids, rp_addr, hv, cfg):
     """Which alias actually received a forwarded message (Cloudflare Email
-    Routing). Ported from PR #176. Evidence only; it never lowers a score."""
-    hosts = [h for r in received for h in (r.get("from", ""), r.get("by", "")) if h]
+    Routing). Ported from PR #176. Evidence only.
+
+    `cloudflare_email_routing` is True only when the evidence is TRUSTED: a
+    Cloudflare `by` host on one of our own top hops, or a Cloudflare
+    authserv-id on a trusted Authentication-Results. A Cloudflare name that
+    appears only in headers below our boundary (which the sender could have
+    written) is reported in `cloudflare_routing_claimed_untrusted` and never
+    changes a score (review finding B-1)."""
+    hops = _trusted_hops(received, cfg)
+    trusted_hosts = [r["by"] for r in hops if r.get("by")]
+    trusted_ids = [a["authserv_id"] for a in trusted_ar]
+    trusted_cf = any(_CF_ROUTING_RE.search(h) for h in trusted_hosts + trusted_ids)
+    all_hosts = [h for r in received for h in (r.get("from", ""), r.get("by", "")) if h]
+    claimed_cf = any(_CF_ROUTING_RE.search(h) for h in all_hosts + list(all_ar_ids))
     fwd_for = " ".join(hv("X-Forwarded-For")).split()
     fwd_to = hv("X-Forwarded-To")
     return {
-        "cloudflare_email_routing": any(_CF_ROUTING_RE.search(h) for h in hosts + list(ar_ids)),
+        "cloudflare_email_routing": trusted_cf,
+        "cloudflare_routing_claimed_untrusted": claimed_cf and not trusted_cf,
         "srs_return_path": bool(_SRS_RE.match(rp_addr.rpartition("@")[0])) if rp_addr else False,
         "received_alias": fwd_for[0] if fwd_for else "",
         "forwarded_to": fwd_to[0] if fwd_to else "",
@@ -630,7 +675,6 @@ def analyze_bytes(raw, cfg=None, source_name=None):
         f.add("empty_message", "medium", "empty input")
         return _finish(report, f, {}, verdict="not_assessed")
 
-    raw = strip_emlx(raw)
     msg = email.message_from_bytes(raw, policy=email.policy.default)
 
     # --- raw header order (positions) for A-R vs Received comparison
@@ -802,9 +846,9 @@ def analyze_bytes(raw, cfg=None, source_name=None):
                   "receiver says DMARC pass but neither SPF nor DKIM is "
                   "aligned+pass in the same header (inconsistent report)",
                   spf=spf, dkim=dkim, alignment=align)
-    forwarding = forwarding_evidence(received, [p["authserv_id"] for p in
-                                                (parse_auth_results(x["value"]) for x in ar_raw)],
-                                     rp_addrs[0][1] if rp_addrs else "", hv)
+    forwarding = forwarding_evidence(received, trusted,
+                                     [parse_auth_results(x["value"])["authserv_id"] for x in ar_raw],
+                                     rp_addrs[0][1] if rp_addrs else "", hv, cfg)
     if rp_dom and from_dom and not relaxed_aligned(rp_dom, from_dom):
         if forwarding["srs_return_path"] and forwarding["cloudflare_email_routing"]:
             # A forwarder rewrote the envelope sender (SRS). The mismatch is
@@ -1100,9 +1144,7 @@ def analyze_file(path, cfg=None):
                             "evidence": {"size": st.st_size}}]
         rep["severity"], rep["verdict"], rep["score"] = "medium", "not_assessed", 3
         return rep
-    with open(path, "rb") as fh:
-        raw = fh.read()
-    return analyze_bytes(raw, cfg, os.path.basename(path))
+    return analyze_bytes(read_message(path), cfg, os.path.basename(path))
 
 
 # ------------------------------------------------------------ audit log

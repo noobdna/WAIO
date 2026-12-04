@@ -85,8 +85,7 @@ def cmd_scan(a):
         try:
             if a.intel or resolver is not None:
                 from mail_guard_offline import intel
-                with open(path, "rb") as fh:
-                    raw = mgm_lib.strip_emlx(fh.read(mgm_lib.MAX_EML_BYTES + 1))
+                raw = mgm_lib.read_message(path, mgm_lib.MAX_EML_BYTES + 1)
                 rep = intel.analyze(raw, cfg, resolver, source_name=os.path.basename(path))
             else:
                 rep = mgm_lib.analyze_file(path, cfg)

@@ -282,9 +282,19 @@ def ids(rep):
 
 class TestPR176Ports(unittest.TestCase):
     def test_emlx_wrapper_stripped(self):
+        # The wrapper is removed for .emlx FILES (read_message); analyze_bytes
+        # itself no longer strips anything (review finding B-2).
         msg = (R_HDR + "\nhello\n").encode()
         emlx = str(len(msg)).encode() + b"\n" + msg + b'<?xml version="1.0"?><plist><dict/></plist>\n'
-        a, b = L.analyze_bytes(msg), L.analyze_bytes(emlx)
+        d = tempfile.mkdtemp()
+        try:
+            p = os.path.join(d, "1.emlx")
+            with open(p, "wb") as fh:
+                fh.write(emlx)
+            self.assertEqual(L.read_message(p), msg)
+            a, b = L.analyze_bytes(msg), L.analyze_file(p)
+        finally:
+            shutil.rmtree(d)
         self.assertNotIn("not_an_email", ids(b))
         self.assertEqual((a["verdict"], sorted(ids(a))), (b["verdict"], sorted(ids(b))))
         self.assertEqual(L.strip_emlx(msg), msg)                 # plain .eml untouched
@@ -358,6 +368,148 @@ class TestPR176Ports(unittest.TestCase):
                    'Content-Transfer-Encoding: base64\n\nTVo=\n--B--\n' % fname).encode()
             found = ids(L.analyze_bytes(raw)) & {"attachment_dangerous", "attachment_double_extension"}
             self.assertTrue(found, fname)
+
+
+# ------------------------------------- review findings B-1 / B-2 (PR #244)
+# Each test first reproduces the defect exactly as it was found in the final
+# review of 31d22f2, then pins the fixed behaviour. No detection rule is
+# relaxed: B-1 only narrows when the SRS exemption applies, B-2 only narrows
+# when the .emlx wrapper is removed.
+B_CFG = {"allow_documentation_ips": True, "protected_domains": ["example.com"]}
+B_TOP = ("Return-Path: <%s>\n"
+         "Received: from mx.evil.test (mx.evil.test [198.51.100.5]) by inbound.receiver.example "
+         "with ESMTPS id 9; Thu, 03 Dec 2026 01:00:09 +0000\n")
+B_FORGED_CF_RCV = ("Received: from relay.evil.test (relay.evil.test [198.51.100.6]) by mx.cloudflare.net "
+                   "with ESMTPS id 8; Thu, 03 Dec 2026 01:00:05 +0000\n")
+B_REST = ("From: Billing <billing@evil.test>\nTo: b@example.org\nSubject: invoice\n"
+          "Date: Thu, 03 Dec 2026 01:00:00 +0000\nMessage-ID: <1@evil.test>\n\nPay here.\n")
+B_PLAIN_RP = "bounce@other.test"
+B_SRS_RP = "SRS0=ab=XY=evil.test=billing@other.test"
+
+
+def _b(raw, cfg=B_CFG):
+    return L.analyze_bytes(raw.encode() if isinstance(raw, str) else raw, cfg)
+
+
+class TestReviewB1ForgedForwarding(unittest.TestCase):
+    """B-1: the SRS exemption trusted Cloudflare names in ANY header, so one
+    forged 'by mx.cloudflare.net' line below the boundary turned
+    suspicious (7) into review (4)."""
+
+    def test_B1_reproduction_forged_cf_received_below_boundary(self):
+        baseline = _b(B_TOP % B_PLAIN_RP + B_REST)
+        attack = _b(B_TOP % B_SRS_RP + B_FORGED_CF_RCV + B_REST)
+        self.assertEqual(baseline["verdict"], "suspicious")
+        # defect: attack was verdict=review score=4 with return_path_srs_forwarded
+        self.assertEqual(attack["verdict"], baseline["verdict"])
+        self.assertGreaterEqual(attack["score"], baseline["score"])
+        self.assertIn("return_path_misaligned", ids(attack))
+        self.assertNotIn("return_path_srs_forwarded", ids(attack))
+        fwd = attack["details"]["forwarding"]
+        self.assertFalse(fwd["cloudflare_email_routing"])
+        self.assertTrue(fwd["cloudflare_routing_claimed_untrusted"])
+        self.assertTrue(fwd["srs_return_path"])
+
+    def test_B1_reproduction_forged_cf_auth_results(self):
+        attack = _b(B_TOP % B_SRS_RP + "Authentication-Results: mx.cloudflare.net; spf=none\n" + B_REST)
+        self.assertIn("return_path_misaligned", ids(attack))
+        self.assertNotIn("return_path_srs_forwarded", ids(attack))
+        self.assertFalse(attack["details"]["forwarding"]["cloudflare_email_routing"])
+        self.assertIn("forged_auth_results", ids(attack))      # existing rule still fires
+
+    def test_B1_srs_alone_never_exempts(self):
+        r = _b(B_TOP % B_SRS_RP + B_REST)
+        self.assertIn("return_path_misaligned", ids(r))
+        self.assertFalse(r["details"]["forwarding"]["cloudflare_routing_claimed_untrusted"])
+
+    def test_B1_trusted_cloudflare_hop_still_exempts(self):
+        # the intended case keeps working: our own top hop is Cloudflare
+        top = ("Return-Path: <%s>\n"
+               "Received: from mx.evil.test (mx.evil.test [198.51.100.5]) by mx.cloudflare.net "
+               "with ESMTPS id 9; Thu, 03 Dec 2026 01:00:09 +0000\n") % B_SRS_RP
+        r = _b(top + B_REST)
+        self.assertIn("return_path_srs_forwarded", ids(r))
+        self.assertNotIn("return_path_misaligned", ids(r))
+        self.assertTrue(r["details"]["forwarding"]["cloudflare_email_routing"])
+
+    def test_B1_cloudflare_hop_below_a_foreign_hop_is_not_trusted(self):
+        # A real forwarding chain whose top hop is a receiver we do not trust
+        # (e.g. a mailbox provider not in trusted_receiver_suffixes) gets no
+        # exemption: conservative until the trust config names that hop.
+        # The default trust config is NOT changed here.
+        top = ("Return-Path: <%s>\n"
+               "Received: from mx.cloudflare.net (mx.cloudflare.net [198.51.100.9]) by mx.mailbox.example "
+               "with ESMTPS id 10; Thu, 03 Dec 2026 01:00:10 +0000\n") % B_SRS_RP
+        r = _b(top + B_FORGED_CF_RCV + B_REST)
+        self.assertIn("return_path_misaligned", ids(r))
+        self.assertEqual(L.DEFAULT_CONFIG["trusted_receiver_suffixes"], ["cloudflare.net", "mx.cloudflare.net"])
+        self.assertEqual(L.DEFAULT_CONFIG["trusted_authserv_ids"], ["mx.cloudflare.net"])
+
+    def test_B1_baseline_unchanged(self):
+        # values measured on 31d22f2 (before the fix) for the non-forwarded
+        # message: the fix must not move them
+        r = _b(B_TOP % B_PLAIN_RP + B_REST)
+        self.assertEqual((r["verdict"], r["score"]), ("suspicious", 7))
+        rp = [f for f in r["findings"] if f["id"] == "return_path_misaligned"]
+        self.assertEqual([f["severity"] for f in rp], ["medium"])
+
+
+class TestReviewB2EmlxOnlyForEmlx(unittest.TestCase):
+    """B-2: strip_emlx ran on every input, so a plain .eml whose first line
+    is digits was truncated and its verdict changed."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.msg = (B_TOP % B_PLAIN_RP + B_REST).encode()
+        self.raw = b"60\n" + self.msg                       # digits first line, .eml
+
+    def tearDown(self):
+        shutil.rmtree(self.d)
+
+    def _write(self, name, data):
+        p = os.path.join(self.d, name)
+        with open(p, "wb") as fh:
+            fh.write(data)
+        return p
+
+    def test_B2_reproduction_eml_is_analyzed_as_stored(self):
+        truncated = L.analyze_bytes(L.strip_emlx(self.raw), B_CFG)  # what the defect did
+        rep = L.analyze_file(self._write("x.eml", self.raw), B_CFG)
+        as_stored = L.analyze_bytes(self.raw, B_CFG)
+        self.assertEqual(L.read_message(os.path.join(self.d, "x.eml")), self.raw)
+        self.assertEqual((rep["verdict"], sorted(ids(rep))), (as_stored["verdict"], sorted(ids(as_stored))))
+        self.assertNotEqual(sorted(ids(rep)), sorted(ids(truncated)))
+        self.assertNotEqual(rep["verdict"], "no_issue_detected")
+
+    def test_B2_analyze_bytes_never_strips(self):
+        r = L.analyze_bytes(self.raw, B_CFG)
+        self.assertEqual(r["size"], len(self.raw))
+        self.assertEqual(r["sha256"], L.sha256_hex(self.raw))
+        self.assertNotEqual(sorted(ids(r)), sorted(ids(L.analyze_bytes(L.strip_emlx(self.raw), B_CFG))))
+
+    def test_B2_emlx_file_still_unwrapped(self):
+        emlx = str(len(self.msg)).encode() + b"\n" + self.msg + b"<plist/>\n"
+        p = self._write("x.emlx", emlx)
+        self.assertEqual(L.read_message(p), self.msg)
+        a, b = L.analyze_bytes(self.msg, B_CFG), L.analyze_file(p, B_CFG)
+        self.assertEqual((a["verdict"], sorted(ids(a))), (b["verdict"], sorted(ids(b))))
+
+    def test_B2_count_larger_than_data_is_not_a_wrapper(self):
+        self.assertEqual(L.strip_emlx(b"999999\nshort\n"), b"999999\nshort\n")
+
+    def test_B2_cli_scan_keeps_digits_first_eml_intact(self):
+        src = os.path.join(self.d, "in")
+        os.mkdir(src)
+        with open(os.path.join(src, "x.eml"), "wb") as fh:
+            fh.write(self.raw)
+        log = os.path.join(self.d, "a.jsonl")
+        for extra in ([], ["--intel"]):
+            p = subprocess.run(CLI + ["scan", src, "--audit-log", log, "--quiet"] + extra,
+                               capture_output=True, text=True)
+            self.assertEqual(p.returncode, 0, p.stderr)
+        recs, errs = S.read(log)
+        self.assertEqual(errs, [])
+        self.assertEqual([r["report"]["size"] for r in recs], [len(self.raw), len(self.raw)])
 
 
 if __name__ == "__main__":

@@ -57,9 +57,20 @@ v0.1 logs (`mail_guard_monitor`, own JSONL chain, no lock) are read-only:
 `details.forwarding` records Cloudflare Email Routing evidence: whether the
 path went through Cloudflare, whether the Return-Path is an SRS rewrite, and
 which alias received the message (`X-Forwarded-For` / `X-Forwarded-To`;
-addresses are redacted like everywhere else). An SRS Return-Path is reported
-as `return_path_srs_forwarded` (info) instead of `return_path_misaligned`
-only when Cloudflare routing is also in the path.
+addresses are redacted like everywhere else).
+
+`cloudflare_email_routing` counts only **trusted** evidence: a Cloudflare
+`by` host on one of our own top hops (the contiguous run of Received headers
+whose `by` matches `trusted_receiver_suffixes`) or a Cloudflare authserv-id on
+a trusted Authentication-Results. A Cloudflare name that appears only below
+that boundary could have been written by the sender; it is reported as
+`cloudflare_routing_claimed_untrusted` and changes nothing. An SRS
+Return-Path becomes `return_path_srs_forwarded` (info) instead of
+`return_path_misaligned` only with trusted Cloudflare evidence. A forwarding
+chain whose top hop is a receiver not in the trust config gets no exemption.
+
+`.emlx` unwrapping (`read_message`) applies to `.emlx` files only;
+`analyze_bytes` analyzes bytes exactly as given.
 
 ## Two layers of authentication evidence
 
