@@ -1,0 +1,30 @@
+Authentication-Results: mx.cloudflare.net;
+	dkim=pass header.d=example.com header.s=s1;
+	spf=pass (domain of designates sender) smtp.mailfrom=bounce@example.com;
+	dmarc=pass header.from=example.com
+Received: from mail.example.com (mail.example.com [192.0.2.10])
+	by mx.cloudflare.net with ESMTPS id 4abc;
+	Thu, 03 Dec 2026 01:00:05 +0000
+DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed; d=example.com; s=s1;
+	h=from:to:subject:date; bh=AAAA; b=BBBB
+Return-Path: <bounce@example.com>
+From: Example <hello@example.com>
+To: user@example.org
+Subject: Notice
+Date: Thu, 03 Dec 2026 10:00:00 +0900
+Message-ID: <1@example.com>
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="ALT"
+
+--ALT
+Content-Type: text/plain; charset=utf-8
+
+Hello https://www.example.com/a
+--ALT
+Content-Type: text/html; charset=utf-8
+Content-Transfer-Encoding: base64
+
+PGh0bWw+PGJvZHk+PHA+SGVsbG88L3A+PGEgaHJlZj0iaHR0cHM6Ly93d3cuZXhhbXBsZS5jb20v
+YSI+aHR0cHM6Ly93d3cuZXhhbXBsZS5jb20vYTwvYT48aW1nIHNyYz0iaHR0cHM6Ly9pbWcuZXhh
+bXBsZS5jb20veC5wbmciPjwvYm9keT48L2h0bWw+
+--ALT--

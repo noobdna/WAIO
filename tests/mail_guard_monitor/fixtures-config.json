@@ -1,0 +1,5 @@
+{
+ "_comment": "Synthetic fixtures only: documentation IPs allowed; the example.* family plays the operator's own domains.",
+ "allow_documentation_ips": true,
+ "protected_domains": ["example.com", "example.net", "example.org"]
+}

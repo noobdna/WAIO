@@ -1,0 +1,3 @@
+rfc8463-A3.eml / rfc8463-dns.json: RFC 8463 Appendix A (A.2 DNS records, A.3 signed message),
+extracted from https://www.rfc-editor.org/rfc/rfc8463.txt (sha256 0075de8a5f839be6df2db4588922ca3781ad2c43b1d5a9d9eca2f0443981c36b) on 2026-12-04.
+Used as an independent DKIM verification vector.

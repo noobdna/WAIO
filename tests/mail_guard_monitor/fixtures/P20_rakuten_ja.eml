@@ -1,0 +1,20 @@
+Authentication-Results: mx.cloudflare.net;
+	dkim=pass header.d=rakuten-card-security.test header.s=s1;
+	spf=pass (domain of designates sender) smtp.mailfrom=bounce@rakuten-card-security.test;
+	dmarc=pass header.from=rakuten-card-security.test
+Received: from mx.rakuten-card-security.test (mx.rakuten-card-security.test [198.51.100.50])
+	by mx.cloudflare.net with ESMTPS id 4abc;
+	Thu, 03 Dec 2026 01:00:05 +0000
+DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed; d=rakuten-card-security.test; s=s1;
+	h=from:to:subject:date; bh=AAAA; b=BBBB
+Return-Path: <b@rakuten-card-security.test>
+From: =?UTF-8?B?5qW95aSp44Kr44O844OJ?= <info@rakuten-card-security.test>
+To: user@example.org
+Subject: =?UTF-8?B?44CQ6YeN6KaB44CR44GU5pys5Lq656K66KqN?=
+Date: Thu, 03 Dec 2026 10:00:00 +0900
+Message-ID: <1@example.com>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: 8bit
+
+不正なアクセスを検知しました。本人確認: https://rakuten-card-security.test/auth

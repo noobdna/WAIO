@@ -1,0 +1,21 @@
+Authentication-Results: mx.cloudflare.net;
+	dkim=pass header.d=example.com header.s=s1;
+	spf=pass (domain of designates sender) smtp.mailfrom=bounce@example.com;
+	dmarc=pass header.from=example.com
+Received: from mail.example.com (mail.example.com [192.0.2.10])
+	by mx.cloudflare.net with ESMTPS id 4abc;
+	Thu, 03 Dec 2026 01:00:05 +0000
+DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed; d=example.com; s=s1;
+	h=from:to:subject:date; bh=AAAA; b=BBBB
+Return-Path: <bounce@example.com>
+From: =?ISO-2022-JP?B?GyRCJDQwRkZiGyhC?= <info@example.com>
+To: user@example.org
+Subject: =?ISO-2022-JP?B?GyRCJCpMZCQkOWckbyQ7GyhC?=
+Date: Thu, 03 Dec 2026 10:00:00 +0900
+Message-ID: <1@example.com>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=ISO-2022-JP
+Content-Transfer-Encoding: 7bit
+
+お問い合わせありがとうございます。
+https://www.example.com/faq
