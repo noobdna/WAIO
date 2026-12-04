@@ -12,8 +12,8 @@ not evidence of safety.
 
 import re
 
-from dnsdata import DNSTempError
-from mgm_lib import org_domain
+from .dnsdata import DNSTempError
+from .mgm_lib import org_domain
 
 
 def parse_record(txt):

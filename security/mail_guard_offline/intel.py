@@ -10,13 +10,13 @@ import email
 import email.policy
 import re
 
-import dkim
-import dmarc
-import mgm_lib
-import sigparts
-import spf
-import transport
-from dnsdata import NoResolver
+from . import dkim
+from . import dmarc
+from . import mgm_lib
+from . import sigparts
+from . import spf
+from . import transport
+from .dnsdata import NoResolver
 
 INTEL_VERSION = "0.2.0"
 

@@ -20,10 +20,19 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "mail_guard_monitor"))
-import pkiutil  # noqa: E402
+# Shared parsers come from the mail_guard_offline package. security/ is
+# APPENDED to sys.path (never inserted), so nothing there can shadow an
+# installed module, and the identity check refuses a same-named package.
+_SECURITY = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _SECURITY not in sys.path:
+    sys.path.append(_SECURITY)
+import mail_guard_offline  # noqa: E402
 
-VERSION = "0.1.0"
+if os.path.dirname(os.path.dirname(os.path.abspath(mail_guard_offline.__file__))) != _SECURITY:
+    raise ImportError("mail_guard_offline resolved outside this repository: %s" % mail_guard_offline.__file__)
+from mail_guard_offline import pkiutil  # noqa: E402
+
+VERSION = "0.2.0"
 
 # --------------------------------------------------------- classification
 
@@ -195,15 +204,34 @@ def _rsa_bits_from_blob(b64):
         return None
 
 
+def tls_lib_pq_capable(version):
+    """(pq_capable, note) from a TLS library version string such as
+    "OpenSSL 3.5.1 1 Jul 2025" or "LibreSSL 3.3.6". OpenSSL 3.5 is the first
+    release with ML-KEM/ML-DSA; versions are compared numerically, so 3.10
+    and 4.x count as capable. LibreSSL and unknown libraries are reported as
+    not capable, with a note saying why."""
+    v = (version or "").strip()
+    m = re.match(r"OpenSSL\s+(\d+)\.(\d+)", v)
+    if m:
+        ok = (int(m.group(1)), int(m.group(2))) >= (3, 5)
+        return ok, ("OpenSSL >= 3.5: ML-KEM/ML-DSA available" if ok else "OpenSSL < 3.5: no ML-KEM/ML-DSA")
+    if v.startswith("LibreSSL"):
+        return False, "LibreSSL: not assessed as PQ-capable (ML-KEM support UNVERIFIED for this version)"
+    if not v:
+        return False, "missing"
+    return False, "unrecognised TLS library version string; not assessed as PQ-capable"
+
+
 def collect_tls_libs(probe_pq_tls=False, workdir=None):
     items = []
     rc, out, _ = _run(["/usr/bin/openssl", "version"])
+    cap, note = tls_lib_pq_capable(out)
     items.append({"asset": "system openssl (/usr/bin/openssl)", "role": "library",
-                  "algorithm": out.strip() or "missing", "pq_capable": False,
-                  "note": "LibreSSL: no ML-KEM/ML-DSA support in this version"})
+                  "algorithm": out.strip() or "missing", "pq_capable": cap, "note": note})
     import ssl
+    cap, note = tls_lib_pq_capable(ssl.OPENSSL_VERSION)
     items.append({"asset": "python ssl module", "role": "library", "algorithm": ssl.OPENSSL_VERSION,
-                  "pq_capable": "OpenSSL 3.5" in ssl.OPENSSL_VERSION or "OpenSSL 3.6" in ssl.OPENSSL_VERSION})
+                  "pq_capable": cap, "note": note})
     node = shutil.which("node")
     if node:
         rc, out, _ = _run([node, "-p", "process.version+' '+process.versions.openssl"])
@@ -218,6 +246,8 @@ def collect_tls_libs(probe_pq_tls=False, workdir=None):
         items.append(item)
     return items
 
+
+PROBE_TIMEOUT = 20
 
 _PROBE_JS = r"""
 const tls=require("tls"),fs=require("fs");const sv=process.env.SV,cv=process.env.CV;
@@ -243,7 +273,11 @@ def probe_node_pq_tls(node, workdir):
 
     def one(sv, cv):
         env = dict(os.environ, SV=sv, CV=cv, K=k, C=c)
-        p = subprocess.run([node, "-e", _PROBE_JS], capture_output=True, text=True, env=env, timeout=20)
+        try:
+            p = subprocess.run([node, "-e", _PROBE_JS], capture_output=True, text=True, env=env,
+                               timeout=PROBE_TIMEOUT)
+        except (OSError, subprocess.TimeoutExpired):
+            return "TIMEOUT"          # never VERIFIED, never a crash
         return p.stdout.strip()
     pos = one("X25519MLKEM768", "X25519MLKEM768")
     neg = one("X25519MLKEM768", "X25519")
@@ -280,9 +314,8 @@ def collect_certs(paths, now=None):
 
 def collect_dkim(snapshot, domain, selectors):
     import base64
-    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "mail_guard_monitor"))
-    from crypto_prims import DERError, parse_rsa_public_key
-    from dkim import parse_tags
+    from mail_guard_offline.crypto_prims import DERError, parse_rsa_public_key
+    from mail_guard_offline.dkim import parse_tags
     items = []
     for s in selectors:
         name = "%s._domainkey.%s" % (s, domain)

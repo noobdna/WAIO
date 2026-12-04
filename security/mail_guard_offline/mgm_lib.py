@@ -26,9 +26,8 @@ import json
 import os
 import re
 import urllib.parse
-from datetime import datetime, timezone
 
-VERSION = "0.1.1"
+VERSION = "0.2.0"
 MAX_EML_BYTES = 25 * 1024 * 1024
 MAX_TEXT_SCAN = 2 * 1024 * 1024
 
@@ -584,12 +583,41 @@ def _parse_dkim_sigs(values):
     return sigs
 
 
+def strip_emlx(raw):
+    """Apple Mail .emlx = "<byte count>\n" + RFC 822 message + XML plist.
+    Return the message bytes; anything else is returned unchanged. (Ported
+    from PR #176's load_message, integration decision D-1 option c.)"""
+    first, nl, rest = raw.partition(b"\n")
+    count = first.strip()
+    if nl and count.isdigit() and len(count) <= 10:
+        return rest[:int(count)]
+    return raw
+
+
+_SRS_RE = re.compile(r"(?i)^srs[01][=+-]")
+_CF_ROUTING_RE = re.compile(r"(?i)(^|\.)(cloudflare-email\.net|mx\.cloudflare\.net)$")
+
+
+def forwarding_evidence(received, ar_ids, rp_addr, hv):
+    """Which alias actually received a forwarded message (Cloudflare Email
+    Routing). Ported from PR #176. Evidence only; it never lowers a score."""
+    hosts = [h for r in received for h in (r.get("from", ""), r.get("by", "")) if h]
+    fwd_for = " ".join(hv("X-Forwarded-For")).split()
+    fwd_to = hv("X-Forwarded-To")
+    return {
+        "cloudflare_email_routing": any(_CF_ROUTING_RE.search(h) for h in hosts + list(ar_ids)),
+        "srs_return_path": bool(_SRS_RE.match(rp_addr.rpartition("@")[0])) if rp_addr else False,
+        "received_alias": fwd_for[0] if fwd_for else "",
+        "forwarded_to": fwd_to[0] if fwd_to else "",
+    }
+
+
 def analyze_bytes(raw, cfg=None, source_name=None):
     """Analyze one message. Returns a report dict (JSON-serializable)."""
     cfg = dict(DEFAULT_CONFIG, **(cfg or {}))
     f = Findings()
     report = {
-        "tool": "mail_guard_monitor", "version": VERSION,
+        "tool": "mail_guard_offline", "version": VERSION,
         "mode": "MONITOR_ONLY", "action_taken": "none",
         "crypto_verified": False,
         "source": source_name, "size": len(raw), "sha256": sha256_hex(raw),
@@ -602,6 +630,7 @@ def analyze_bytes(raw, cfg=None, source_name=None):
         f.add("empty_message", "medium", "empty input")
         return _finish(report, f, {}, verdict="not_assessed")
 
+    raw = strip_emlx(raw)
     msg = email.message_from_bytes(raw, policy=email.policy.default)
 
     # --- raw header order (positions) for A-R vs Received comparison
@@ -773,11 +802,22 @@ def analyze_bytes(raw, cfg=None, source_name=None):
                   "receiver says DMARC pass but neither SPF nor DKIM is "
                   "aligned+pass in the same header (inconsistent report)",
                   spf=spf, dkim=dkim, alignment=align)
+    forwarding = forwarding_evidence(received, [p["authserv_id"] for p in
+                                                (parse_auth_results(x["value"]) for x in ar_raw)],
+                                     rp_addrs[0][1] if rp_addrs else "", hv)
     if rp_dom and from_dom and not relaxed_aligned(rp_dom, from_dom):
-        sev = "low" if align.get("dkim_aligned_and_pass") else "medium"
-        f.add("return_path_misaligned", sev,
-              "Return-Path (envelope) organization differs from From",
-              return_path_domain=rp_dom, from_domain=from_dom)
+        if forwarding["srs_return_path"] and forwarding["cloudflare_email_routing"]:
+            # A forwarder rewrote the envelope sender (SRS). The mismatch is
+            # the forwarder's doing, so it is recorded but not scored.
+            f.add("return_path_srs_forwarded", "info",
+                  "Return-Path is an SRS rewrite by the forwarder; envelope "
+                  "alignment with From cannot be judged",
+                  return_path_domain=rp_dom, from_domain=from_dom)
+        else:
+            sev = "low" if align.get("dkim_aligned_and_pass") else "medium"
+            f.add("return_path_misaligned", sev,
+                  "Return-Path (envelope) organization differs from From",
+                  return_path_domain=rp_dom, from_domain=from_dom)
     if dkim_sigs and from_dom and not any(relaxed_aligned(s["d"], from_dom)
                                           for s in dkim_sigs if s["d"]):
         f.add("dkim_d_misaligned", "low",
@@ -1017,6 +1057,7 @@ def analyze_bytes(raw, cfg=None, source_name=None):
 
     details = {"headers": headers_summary, "auth": auth, "alignment": align,
                "received_path": path, "origin_ip": origin_ip,
+               "forwarding": forwarding,
                "mime": {"parts": mime["parts"][:50],
                         "attachments": mime["attachments"][:50],
                         "defects": mime["defects"]},
@@ -1153,36 +1194,17 @@ def scrub_secrets(obj):
     return obj
 
 
-class AuditLog:
-    """Append-only JSONL with a sha256 hash chain (tamper evidence)."""
+class LegacyAuditLog:
+    """READ-ONLY reader for v0.1 logs (mail_guard_monitor's own JSONL chain).
+
+    v0.1 appended without a lock or checkpoint (concurrent writers broke the
+    chain, a cut-off tail went unnoticed). New logs are written only through
+    auditstore (BOZE chain, decision D-3); this class exists so old logs can
+    still be listed and verified via `mgo.py ... --legacy`. It never writes.
+    """
 
     def __init__(self, path):
         self.path = path
-
-    def _last(self):
-        if not os.path.exists(self.path):
-            return 0, "0" * 64
-        seq, prev = 0, "0" * 64
-        with open(self.path, "rb") as fh:
-            for line in fh:
-                line = line.strip()
-                if not line:
-                    continue
-                rec = json.loads(line)
-                seq, prev = rec["seq"], rec["hash"]
-        return seq, prev
-
-    def append(self, report):
-        seq, prev = self._last()
-        rec = {"seq": seq + 1, "ts": datetime.now(timezone.utc).isoformat(),
-               "prev": prev, "report": scrub_secrets(report)}
-        rec["hash"] = sha256_hex(json.dumps(
-            {k: rec[k] for k in ("seq", "ts", "prev", "report")},
-            sort_keys=True, ensure_ascii=False).encode())
-        fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-        with os.fdopen(fd, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(rec, sort_keys=True, ensure_ascii=False) + "\n")
-        return rec
 
     def read(self):
         if not os.path.exists(self.path):
