@@ -46,3 +46,8 @@ security/shadow_ai/known_ai_allowlist.conf
 # Python bytecode
 __pycache__/
 *.pyc
+
+# reports/: local-only forensic/incident reports (real IOCs, IPs,
+# hostnames, email data) -- same per-deployment-real-data class as the
+# Phase 29 paths above. Never commit to this public repo.
+reports/
