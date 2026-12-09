@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>GIW -- Global Incident Watch (MVP)</title>
+<style>
+  body { font-family: -apple-system, system-ui, sans-serif; margin: 2rem; background: #0b0f14; color: #e6edf3; }
+  h1 { font-size: 1.3rem; }
+  .notice { background: #1c2a1f; border: 1px solid #2ea043; padding: 0.75rem 1rem; border-radius: 6px; margin-bottom: 1.5rem; font-size: 0.9rem; }
+  table { width: 100%; border-collapse: collapse; margin-bottom: 2rem; font-size: 0.85rem; }
+  th, td { text-align: left; padding: 0.4rem 0.6rem; border-bottom: 1px solid #30363d; vertical-align: top; }
+  th { color: #8b949e; font-weight: 600; }
+  .unknown { color: #8b949e; }
+  .score-bar { display: inline-block; height: 0.6rem; background: #2ea043; border-radius: 3px; }
+  code { background: #161b22; padding: 0.1rem 0.3rem; border-radius: 3px; }
+  .caveat { color: #d29922; }
+</style>
+</head>
+<body>
+<h1>GIW -- Global Incident Watch (MVP, read-only)</h1>
+<div class="notice">
+  このダッシュボードは読み取り専用です。自動的な攻撃認定・遮断・外部通知は行いません。
+  原因不明の相関は <code>unknown</code> として表示されます。
+</div>
+
+<h2>Sources (Official Source Registry)</h2>
+<table id="sources"><thead><tr><th>ID</th><th>Name</th><th>Kind</th><th>Region</th><th>Reliability</th></tr></thead><tbody></tbody></table>
+
+<h2>Incidents</h2>
+<table id="incidents"><thead><tr><th>ID</th><th>Source</th><th>Region</th><th>Observed</th><th>Category</th><th>Cause</th><th>Severity</th></tr></thead><tbody></tbody></table>
+
+<h2>Correlations</h2>
+<table id="correlations"><thead><tr><th>ID</th><th>Incidents</th><th>Window</th><th>Assessed cause</th><th>Confidence</th><th>Caveats</th></tr></thead><tbody></tbody></table>
+
+<script>
+async function loadJson(path) {
+  try {
+    const res = await fetch(path);
+    if (!res.ok) return [];
+    return await res.json();
+  } catch (e) {
+    return [];
+  }
+}
+
+function cell(text, cls) {
+  const td = document.createElement("td");
+  td.textContent = text;
+  if (cls) td.className = cls;
+  return td;
+}
+
+async function renderSources() {
+  const rows = await loadJson("/api/sources");
+  const tbody = document.querySelector("#sources tbody");
+  for (const s of rows) {
+    const tr = document.createElement("tr");
+    tr.append(cell(s.source_id), cell(s.name), cell(s.kind), cell(s.region), cell(s.reliability));
+    tbody.appendChild(tr);
+  }
+}
+
+async function renderIncidents() {
+  const rows = await loadJson("/api/incidents");
+  const tbody = document.querySelector("#incidents tbody");
+  for (const r of rows) {
+    const tr = document.createElement("tr");
+    tr.append(
+      cell(r.incident_id), cell(r.source_id), cell(r.region), cell(r.observed_at),
+      cell(r.category), cell(r.cause, r.cause === "unknown" ? "unknown" : ""), cell(r.severity)
+    );
+    tbody.appendChild(tr);
+  }
+}
+
+async function renderCorrelations() {
+  const rows = await loadJson("/api/correlations");
+  const tbody = document.querySelector("#correlations tbody");
+  for (const c of rows) {
+    const tr = document.createElement("tr");
+    const score = c.confidence ? c.confidence.score : 0;
+    const caveats = c.confidence ? (c.confidence.caveats || []).join("; ") : "";
+    const scoreCell = document.createElement("td");
+    const bar = document.createElement("span");
+    bar.className = "score-bar";
+    bar.style.width = Math.round(score * 80) + "px";
+    scoreCell.appendChild(bar);
+    scoreCell.append(" " + score.toFixed(2));
+
+    tr.append(
+      cell(c.correlation_id),
+      cell((c.incident_ids || []).length + " incidents"),
+      cell(`${c.window_start} .. ${c.window_end}`),
+      cell(c.assessed_cause, c.assessed_cause === "unknown" ? "unknown" : "")
+    );
+    tr.appendChild(scoreCell);
+    tr.appendChild(cell(caveats, "caveat"));
+    tbody.appendChild(tr);
+  }
+}
+
+renderSources();
+renderIncidents();
+renderCorrelations();
+</script>
+</body>
+</html>
