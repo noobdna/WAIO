@@ -1,0 +1,19 @@
+Authentication-Results: mx.cloudflare.net;
+	dkim=none header.d= header.s=s1;
+	spf=pass (domain of designates sender) smtp.mailfrom=bounce@examp1e.test;
+	dmarc=none header.from=examp1e.test
+Received: from mx.examp1e.test (mx.examp1e.test [198.51.100.13])
+	by mx.cloudflare.net with ESMTPS id 4abc;
+	Thu, 03 Dec 2026 01:00:05 +0000
+Return-Path: <ceo@examp1e.test>
+From: CEO Taro <ceo@examp1e.test>
+To: user@example.org
+Subject: 至急: 振込依頼
+Date: Thu, 03 Dec 2026 10:00:00 +0900
+Message-ID: <1@example.com>
+MIME-Version: 1.0
+Reply-To: ceo.private@freemail.test
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: 8bit
+
+本日中に下記口座へ振込をお願いします。詳細は返信で。

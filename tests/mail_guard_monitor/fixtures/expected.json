@@ -1,0 +1,347 @@
+{
+ "E01_not_email.eml": {
+  "label": "error",
+  "must_include": [
+   "not_an_email"
+  ],
+  "must_not_include": [
+   "from_header_count"
+  ],
+  "note": ""
+ },
+ "E02_empty.eml": {
+  "label": "error",
+  "must_include": [
+   "empty_message"
+  ],
+  "must_not_include": [],
+  "note": ""
+ },
+ "E03_truncated_mime.eml": {
+  "label": "error",
+  "must_include": [
+   "mime_defects"
+  ],
+  "must_not_include": [],
+  "note": ""
+ },
+ "E04_raw_8bit_header.eml": {
+  "label": "error",
+  "must_include": [
+   "no_trusted_auth_results"
+  ],
+  "must_not_include": [],
+  "note": ""
+ },
+ "L01_aligned_plain.eml": {
+  "label": "legit",
+  "must_include": [],
+  "must_not_include": [
+   "forged_auth_results",
+   "url_anchor_mismatch",
+   "dmarc_fail"
+  ],
+  "note": ""
+ },
+ "L02_esp_newsletter.eml": {
+  "label": "legit",
+  "must_include": [
+   "return_path_misaligned"
+  ],
+  "must_not_include": [
+   "url_anchor_mismatch"
+  ],
+  "note": "ESP: envelope misaligned but DKIM aligned -> low only"
+ },
+ "L03_iso2022jp.eml": {
+  "label": "legit",
+  "must_include": [],
+  "must_not_include": [
+   "mime_defects",
+   "url_anchor_mismatch"
+  ],
+  "note": ""
+ },
+ "L04_password_reset_ja.eml": {
+  "label": "legit",
+  "must_include": [
+   "credential_lure_wording"
+  ],
+  "must_not_include": [
+   "credential_lure_with_risk"
+  ],
+  "note": "legit security notice; lure wording must stay info"
+ },
+ "L05_2fa_en.eml": {
+  "label": "legit",
+  "must_include": [],
+  "must_not_include": [
+   "credential_lure_with_risk"
+  ],
+  "note": ""
+ },
+ "L06_alt_base64_html.eml": {
+  "label": "legit",
+  "must_include": [],
+  "must_not_include": [
+   "url_anchor_mismatch",
+   "mime_defects"
+  ],
+  "note": ""
+ },
+ "L07_pdf_attachment.eml": {
+  "label": "legit",
+  "must_include": [],
+  "must_not_include": [
+   "attachment_dangerous",
+   "attachment_double_extension"
+  ],
+  "note": ""
+ },
+ "L08_mailing_list.eml": {
+  "label": "legit",
+  "must_include": [],
+  "must_not_include": [],
+  "note": "KNOWN HARD: list rewrites break DMARC; header-only tools flag it"
+ },
+ "L09_cp932.eml": {
+  "label": "legit",
+  "must_include": [],
+  "must_not_include": [
+   "mime_defects"
+  ],
+  "note": ""
+ },
+ "L10_subdomain_sender.eml": {
+  "label": "legit",
+  "must_include": [],
+  "must_not_include": [
+   "return_path_misaligned",
+   "url_anchor_mismatch",
+   "dkim_d_misaligned"
+  ],
+  "note": ""
+ },
+ "P01_display_name_spoof.eml": {
+  "label": "phish",
+  "must_include": [
+   "display_name_spoof",
+   "url_brand_impersonation",
+   "credential_lure_with_risk"
+  ],
+  "must_not_include": [],
+  "note": ""
+ },
+ "P02_forged_ar_below_boundary.eml": {
+  "label": "spoof",
+  "must_include": [
+   "forged_auth_results",
+   "dmarc_fail"
+  ],
+  "must_not_include": [],
+  "note": ""
+ },
+ "P02b_forged_ar_direct_connect.eml": {
+  "label": "spoof",
+  "must_include": [
+   "forged_auth_results",
+   "no_trusted_auth_results",
+   "url_ip_literal"
+  ],
+  "must_not_include": [],
+  "note": ""
+ },
+ "P03_untrusted_authserv.eml": {
+  "label": "phish",
+  "must_include": [
+   "untrusted_auth_results_ignored",
+   "no_trusted_auth_results",
+   "url_ip_literal"
+  ],
+  "must_not_include": [
+   "forged_auth_results"
+  ],
+  "note": ""
+ },
+ "P04_anchor_mismatch.eml": {
+  "label": "phish",
+  "must_include": [
+   "url_anchor_mismatch",
+   "credential_lure_with_risk"
+  ],
+  "must_not_include": [],
+  "note": "attacker domain with full auth pass; detected only via link"
+ },
+ "P05_userinfo_ip.eml": {
+  "label": "phish",
+  "must_include": [
+   "url_userinfo",
+   "url_ip_literal",
+   "display_name_brand"
+  ],
+  "must_not_include": [],
+  "note": ""
+ },
+ "P06_backslash_url.eml": {
+  "label": "phish",
+  "must_include": [
+   "url_obfuscated_slashes",
+   "url_brand_impersonation",
+   "dmarc_fail",
+   "spf_fail"
+  ],
+  "must_not_include": [],
+  "note": ""
+ },
+ "P07_punycode.eml": {
+  "label": "phish",
+  "must_include": [
+   "url_punycode",
+   "credential_lure_with_risk"
+  ],
+  "must_not_include": [],
+  "note": ""
+ },
+ "P08_shortener.eml": {
+  "label": "phish",
+  "must_include": [
+   "url_shortener",
+   "dmarc_fail",
+   "spf_softfail"
+  ],
+  "must_not_include": [],
+  "note": ""
+ },
+ "P09_double_ext.eml": {
+  "label": "phish",
+  "must_include": [
+   "attachment_double_extension",
+   "attachment_dangerous"
+  ],
+  "must_not_include": [],
+  "note": "sender authentication passes (compromised account scenario)"
+ },
+ "P10_rtlo.eml": {
+  "label": "phish",
+  "must_include": [
+   "attachment_rtlo"
+  ],
+  "must_not_include": [],
+  "note": ""
+ },
+ "P11_html_attachment.eml": {
+  "label": "phish",
+  "must_include": [
+   "attachment_dangerous"
+  ],
+  "must_not_include": [],
+  "note": ""
+ },
+ "P12_bec_reply_to.eml": {
+  "label": "phish",
+  "must_include": [
+   "reply_to_divergent",
+   "bec_payment_request",
+   "lookalike_domain"
+  ],
+  "must_not_include": [],
+  "note": "BEC: no link; caught via Reply-To + payment wording + lookalike"
+ },
+ "P13_boundary_private_ip.eml": {
+  "label": "spoof",
+  "must_include": [
+   "boundary_ip_not_public",
+   "dmarc_fail"
+  ],
+  "must_not_include": [],
+  "note": ""
+ },
+ "P14_time_reversal.eml": {
+  "label": "spoof",
+  "must_include": [
+   "received_time_reversal",
+   "date_in_future",
+   "dmarc_fail"
+  ],
+  "must_not_include": [],
+  "note": ""
+ },
+ "P15_multiple_from.eml": {
+  "label": "spoof",
+  "must_include": [
+   "from_header_count"
+  ],
+  "must_not_include": [],
+  "note": ""
+ },
+ "P16_javascript_href.eml": {
+  "label": "phish",
+  "must_include": [
+   "url_script_scheme"
+  ],
+  "must_not_include": [],
+  "note": ""
+ },
+ "P17_data_href.eml": {
+  "label": "phish",
+  "must_include": [
+   "url_script_scheme"
+  ],
+  "must_not_include": [],
+  "note": ""
+ },
+ "P18_decimal_ip.eml": {
+  "label": "phish",
+  "must_include": [
+   "url_ip_literal",
+   "credential_lure_with_risk"
+  ],
+  "must_not_include": [],
+  "note": ""
+ },
+ "P19_envelope_spoof.eml": {
+  "label": "spoof",
+  "must_include": [
+   "dmarc_fail",
+   "spf_fail",
+   "dkim_fail",
+   "return_path_misaligned",
+   "dkim_d_misaligned"
+  ],
+  "must_not_include": [],
+  "note": ""
+ },
+ "P20_rakuten_ja.eml": {
+  "label": "phish",
+  "must_include": [
+   "url_brand_impersonation",
+   "credential_lure_with_risk"
+  ],
+  "must_not_include": [],
+  "note": ""
+ },
+ "P21_lookalike_full_auth.eml": {
+  "label": "phish",
+  "must_include": [
+   "lookalike_domain"
+  ],
+  "must_not_include": [],
+  "note": "lookalike with full SPF/DKIM/DMARC pass; needs protected_domains"
+ },
+ "P22_svg_attachment.eml": {
+  "label": "phish",
+  "must_include": [
+   "attachment_dangerous"
+  ],
+  "must_not_include": [],
+  "note": ""
+ },
+ "P23_ar_header_from_mismatch.eml": {
+  "label": "spoof",
+  "must_include": [
+   "dmarc_header_from_mismatch"
+  ],
+  "must_not_include": [],
+  "note": ""
+ }
+}

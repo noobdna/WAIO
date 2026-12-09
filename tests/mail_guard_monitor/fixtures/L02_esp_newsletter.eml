@@ -1,0 +1,22 @@
+Authentication-Results: mx.cloudflare.net;
+	dkim=pass header.d=shop.example.com header.s=s1;
+	spf=pass (domain of designates sender) smtp.mailfrom=bounce@esp.example.net;
+	dmarc=pass header.from=shop.example.com
+Received: from out.esp.example.net (out.esp.example.net [192.0.2.20])
+	by mx.cloudflare.net with ESMTPS id 4abc;
+	Thu, 03 Dec 2026 01:00:05 +0000
+DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed; d=shop.example.com; s=s1;
+	h=from:to:subject:date; bh=AAAA; b=BBBB
+DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed; d=esp.example.net; s=s1;
+	h=from:to:subject:date; bh=AAAA; b=BBBB
+Return-Path: <b-123@esp.example.net>
+From: Shop <news@shop.example.com>
+To: user@example.org
+Subject: December sale
+Date: Thu, 03 Dec 2026 10:00:00 +0900
+Message-ID: <1@example.com>
+MIME-Version: 1.0
+Content-Type: text/html; charset=utf-8
+Content-Transfer-Encoding: 8bit
+
+<p>Sale!</p><a href="https://click.esp.example.net/t/abc">View in browser</a> <a href="https://click.esp.example.net/t/def">Unsubscribe</a>

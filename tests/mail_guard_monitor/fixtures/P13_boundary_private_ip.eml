@@ -1,0 +1,18 @@
+Authentication-Results: mx.cloudflare.net;
+	dkim=none header.d= header.s=s1;
+	spf=fail (domain of designates sender) smtp.mailfrom=bounce@example.com;
+	dmarc=fail header.from=example.com
+Received: from mail.example.com (mail.example.com [10.0.0.5])
+	by mx.cloudflare.net with ESMTPS id 4abc;
+	Thu, 03 Dec 2026 01:00:05 +0000
+Return-Path: <bounce@example.com>
+From: Example <ceo@example.com>
+To: user@example.org
+Subject: Notice
+Date: Thu, 03 Dec 2026 10:00:00 +0900
+Message-ID: <1@example.com>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: 8bit
+
+Please process the attached payment.
