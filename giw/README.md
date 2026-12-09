@@ -23,7 +23,7 @@ No external dependencies -- pure Python 3 standard library, same
 convention as the rest of this repo.
 
 ```bash
-cd /Users/masa/WAIO
+cd /path/to/WAIO   # your local clone of this repository
 
 # Run the tests (stdlib unittest; no pip install required)
 python3 -m unittest discover -s tests/giw -p "test_*.py" -t . -v
