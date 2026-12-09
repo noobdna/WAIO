@@ -12717,3 +12717,242 @@ WAIO and Takomachi stay independent projects; the human keeps final authority.
 - Explicitly unchanged: Emergency Shutdown / DLP, the Guardian state machine,
   `waio.sh` output, and the `アオタコ (Takomachi)` label.
 - Tests: `tests/dashboard_identity_ui_test.sh` (+ `_check.mjs`), wired into CI.
+
+## Phase 108 (2026-11-18): audit log integrity failure handling policy -- formalizing the `broken:1` reconciliation procedure Phases 80/83 already practiced
+
+Triggered by a routine, read-only run of `verify_audit_log_integrity()`
+(`security/lib.sh:476`) against the real deployment on 2026-11-18, which
+reported `broken:1`: line 1 of `logs/security-audit.jsonl` (a pre-chaining
+`shutdown_triggered` event, `timestamp: 2026-09-26T03:31:29Z`, written
+before the tamper-evidence feature existed) carries no `prev_hash` field,
+so it cannot equal the `genesis` value the checker requires of the true
+first line. This is the same finding class Phases 80 and 83 already
+resolved operationally (archive + restart from true genesis). Those two
+phases record *what was done*; nothing in this repo previously wrote down
+*the rule itself* for the next person/session to follow without
+re-deriving it from two scattered incident write-ups. This phase adds
+that rule as policy. **No state file was touched to write this section**
+-- `logs/security-audit.jsonl`, `security/state/.audit_log_chain_checkpoint`,
+`security/state/.audit_log_integrity_alerts.jsonl`, `security/state/GUARDIAN_STATE`,
+and `security/state/SHUTDOWN.lock` are exactly as this phase found them;
+only this file (`ARCHITECTURE.md`, not gitignored) was edited.
+
+### 1. A non-`ok`/`ok:no_checkpoint` result is a failed check, never a normal state
+
+`verify_audit_log_integrity()`'s own contract (its header, same file,
+lines 354-385) already enumerates `broken:N`/`truncated`/
+`checkpoint_mismatch`/`missing`/`unwritable` as distinct failure modes --
+none of them was ever meant to be read as "fine, nothing to do." Any
+process (human or automated) that observes one of these results MUST
+treat the audit trail as currently unverified and MUST NOT report the
+check, the audit log, or the operation it gates as healthy until the
+result is `ok` (a log with content and a matching checkpoint) or
+`ok:no_checkpoint` (a log that genuinely predates the checkpoint feature
+and has never had one). `_handle_audit_log_integrity_alert()` already
+encodes exactly this distinction (`case "$result" in ok|ok:no_checkpoint)
+return 0 ;; esac`, `security/lib.sh:559`) -- this section states it as policy, not new
+behavior.
+
+### 2. A plausible, even likely, benign explanation does not excuse ignoring, hiding, or relabeling the result
+
+`broken:1` here is, with very high confidence, explained by the
+pre-chaining-era first line described above -- the same explanation
+Phase 80's own section 2 independently arrived at for its own `broken:1`.
+"Very high confidence" is not "proven," and policy does not change
+based on how confident the explanation feels: the result stays reported
+exactly as `verify_audit_log_integrity()` printed it (`broken:1`), with
+the explanation recorded alongside it as a hypothesis, never silently
+substituted for the raw result, never downgraded to `ok` in any report,
+dashboard panel, or audit-log entry describing this check.
+
+### 3. When the cause cannot be established, record "integrity cannot be confirmed" -- never affirm or deny tampering
+
+`verify_audit_log_integrity()` is explicitly tamper-*evidence*, not
+tamper-*proof* (its own header, lines 377-385: "an attacker with write
+access to both the log and the checkpoint can, in principle, recompute a
+fully self-consistent fake chain from scratch"). Symmetrically, a
+non-`ok` result does not itself prove tampering occurred -- Phase 80's
+own `broken:1` was truncation-by-accident (an unattended
+`tests/security_test.sh` run against real state), not an attack. Where
+the specific cause of a given `broken:N`/`truncated`/`checkpoint_mismatch`
+cannot be established from the surrounding evidence (surviving chain
+continuity, timestamps, correlated events in
+`.audit_log_integrity_alerts.jsonl`, operator/test activity records),
+the record of the incident states plainly that **integrity cannot be
+confirmed** for the affected range, and stops there -- it does not assert
+"tampering" and does not assert "benign" as a conclusion it has not
+actually earned.
+
+### 4. Preserve the original log, checkpoint, and related alerts, and record SHA256 evidence
+
+Phases 80 and 83 already established "archive, never delete" for the
+pre-reconciliation log and alerts file (moved into `backups/` with their
+real byte sizes confirmed, not removed). This phase adds one concrete
+strengthening to that existing practice: going forward, a reconciliation
+record must also capture the **SHA256** of each preserved file (the
+original `logs/security-audit.jsonl`, the original
+`.audit_log_chain_checkpoint`, and the original
+`.audit_log_integrity_alerts.jsonl`) at the moment of archival, not only
+its size -- the same evidentiary pattern this codebase already uses
+elsewhere for archived audit material (`security/killswitch/killswitch_evidence.py`'s
+MANIFEST, sha256-over-each-file, line ~12545 of this document). Byte
+size alone (Phases 80/83's own standard) confirms nothing was truncated
+in the move; a recorded hash additionally lets anyone, later, confirm an
+archived copy was never altered after the fact. This is a strengthening
+of existing practice, not a correction of it -- Phases 80/83's own
+archives remain valid precedent and are not retroactively deficient for
+predating this addition.
+
+### 5. Starting a new chain: record the boundary, the reason, the approver, and the date/time
+
+Phases 80 and 83 already do most of this by construction: the archived
+file's own name/content preserves the boundary (the exact pre-
+reconciliation log and alerts file, with their real line counts), the
+new chain's first line is a real `audit_log_reconciled` event (through
+`audit_log()` itself) naming the reason and pointing at both archive
+paths by their real paths, and the event's own `timestamp` field records
+the date/time. **Gap identified, not silently resolved**: neither
+Phase 80's nor Phase 83's own write-up, nor the `audit_log_reconciled`
+event schema itself, has a dedicated field recording *who approved* the
+reconciliation -- Phase 80's own text only notes that the action was
+"reported back before proceeding further, rather than silently pivoting
+to a bigger action than what had been explicitly approved," which is a
+narrative record of approval having happened, not a structured one. This
+policy requires an explicit approver record (at minimum: name/role and
+the date/time approval was given) going forward; it does not retroactively
+add one to Phase 80/83's own history, and no change to `audit_log()`'s
+call sites or the `audit_log_reconciled` event's own fields is made in
+this phase -- recording the approver today means including it in the
+human-readable incident write-up (as this section does for itself, see
+below), not a code change. Whether a structured `approved_by` field
+should be added to `audit_log()`'s own schema is a separate decision,
+not made here.
+
+### 6. A new chain counts as recovered only once it verifies `ok`, never before
+
+Restates Phases 80's and 83's own verification step (both phases'
+section 4/point 3: `verify_audit_log_integrity` checked immediately after
+reconciliation, result `ok`, before either phase considered the incident
+closed) as a standing rule: no operation, dashboard status, or report may
+describe audit-log recovery as complete while `verify_audit_log_integrity`
+still returns anything other than `ok` (or `ok:no_checkpoint`, for a chain
+that has not yet had its first checkpoint-bearing write). A reconciliation
+that fails to reach `ok` immediately afterward is not finished -- Phase 80's
+own section 2 is the precedent for discovering and reporting exactly this
+("discovered by writing the corrected checkpoint... and finding
+`verify_audit_log_integrity` still reported `broken:1`") rather than
+declaring success prematurely.
+
+### 7. This phase's own evidence (read-only; nothing below was reconciled)
+
+Per point 4/6 above, applied to this phase's own finding: the real
+`broken:1` result recorded here is NOT reconciled by this phase (no
+archive, no new chain -- policy only, per explicit scope). Evidence as
+observed 2026-11-18, read-only:
+
+- `logs/security-audit.jsonl`: 105 lines, SHA256
+  `<recorded locally, not published>`.
+- `security/state/.audit_log_chain_checkpoint`: content
+  `57:<recorded locally, not published>`.
+- `verify_audit_log_integrity`: `broken:1` -- line 1
+  (`timestamp: 2026-09-26T03:31:29Z`, `event_type: shutdown_triggered`,
+  `run_id: redteam`) has no `prev_hash` field.
+- The log's own last line (line 105,
+  `timestamp: 2026-11-17T23:53:28Z`) is already an
+  `audit_log_integrity_violation` event recording this exact same
+  `broken:1` result from a prior reconciliation run -- i.e. this is a
+  previously-detected, previously-recorded condition, not a newly
+  discovered one.
+- `security/state/GUARDIAN_STATE`: absent -> `guardian_get_state()`
+  (`security/guardian.sh:116`) reports `NORMAL` by its own documented
+  contract (absent file means `NORMAL`, not fail-closed; only a
+  present-but-unreadable/invalid file fails closed to `BLOCKED`). This
+  is independent of the real `SHUTDOWN.lock` state below -- the
+  Guardian Control Plane (`security/guardian.sh`) and the Main Control
+  Plane DLP layer's own shutdown lock (`security/lib.sh`) are two
+  separate mechanisms with no code path making one control the other's
+  reported state (see `security/lib.sh:58-65`'s own boundary note).
+  `guardian_get_state() = NORMAL` does not imply, and is not implied
+  by, `is_shutdown_active()`'s own result.
+- `security/state/.last_reconciled_trigger`: `2026-10-21T15:10:05Z` --
+  the marker `_reconcile_recovery_audit()` (`security/lib.sh:821`) uses
+  to avoid re-flagging a `shutdown_triggered` event it already reported
+  as `shutdown_lock_bypass_suspected`.
+- **`security/state/SHUTDOWN.lock` (correction -- see note below):**
+  the real path `is_shutdown_active()` checks is
+  `SHUTDOWN_LOCK="${WAIO_SHUTDOWN_LOCK:-$SECURITY_LIB_DIR/state/SHUTDOWN.lock}"`
+  (`security/lib.sh:31`); `WAIO_SHUTDOWN_LOCK` confirmed unset in every
+  shell used for this check. At that path, the file **EXISTS** (regular
+  file, 163 bytes, mtime 2026-09-26 12:31 local), content:
+  `reason: redteam phase2 N1: real Guardian SSH auth verification`,
+  `run_id: redteam-n1`, `stage: 1`, `worker: REDTEAM`,
+  `destination: dest-n1`, `triggered_at: 2026-09-26T03:31:43Z`.
+  `is_shutdown_active()` (`security/lib.sh:572-575`, `[ -f
+  "$SHUTDOWN_LOCK" ]`) therefore returns **true**: Emergency Shutdown
+  is currently active on this deployment, not absent.
+  **Correction note**: this bullet previously read "`SHUTDOWN.lock`:
+  absent." That was based on checking the repository-root path
+  (`SHUTDOWN.lock` relative to `~/WAIO`), a path `security/lib.sh`
+  never resolves to -- a path mix-up in how the earlier check was run,
+  not a reflection of the real operational lock state. The corrected
+  value above was obtained 2026-11-18 by reading the resolved
+  `$SHUTDOWN_LOCK` path directly and by calling `is_shutdown_active()`
+  itself, both read-only; no file was modified, no lock was cleared,
+  and `audit_log()` was not invoked in the course of this correction.
+
+**F. Improvement proposals (`security/recover.sh --confirm` reason-strength
+validation, static review only -- NOT IMPLEMENTED, NOT TESTED, require
+approval)**: a separate, read-only static review of `security/recover.sh`'s
+`--confirm`/`--guardian-confirm` reason-strength gate and its regression
+coverage (`tests/recovery_hardening_test.sh`) produced the following
+candidate improvements. None of them has been implemented, none has been
+tested, and none should be read as a description of current behavior --
+they are proposals only, requiring explicit approval before any code or
+test file changes:
+
+1. Replace `security/recover.sh:72-87`'s own inline reason-strength
+   validation (a near-duplicate of the shared implementation) with a
+   call to `validate_reason_strength()` (`security/lib.sh:775`), to
+   remove the risk of the two copies silently diverging over time.
+2. Add `WAIO_GUARDIAN_STATE_FILE` and `WAIO_GUARDIAN_STATE_LOCK_DIR`
+   overrides to `tests/recovery_hardening_test.sh`'s own
+   `fixture_reset()` (lines 64-86), matching the isolation pattern
+   already used by `tests/ducopa_guardian_test.sh` and
+   `tests/e2e/lib_env.sh`. The current test design does not guarantee
+   this isolation.
+3. Add boundary-value test cases for both the reason-length and the
+   distinct-character-count minimums, independently: at the minimum,
+   at minimum-1, and at minimum+1 for each.
+4. Add a round-trip test for a reason containing shell metacharacters
+   and/or newline characters, confirming the exact value recorded by
+   `audit_log()` matches the input (after trimming).
+5. Add a case exercising `--confirm` with its second argument fully
+   omitted while a shutdown is active, to verify symmetry with the
+   existing `--guardian-confirm` equivalent (`tests/security_test.sh`'s
+   own G1).
+
+**Note on current safety (as found, static review only)**: in
+`tests/recovery_hardening_test.sh`'s own `fixture_reset()` (lines
+64-86), `WAIO_AUDIT_LOG_INTEGRITY_ALERTS` and `WAIO_AUDIT_LOG_LOCK_DIR`
+are already explicitly overridden there; `WAIO_GUARDIAN_STATE_FILE` and
+`WAIO_GUARDIAN_STATE_LOCK_DIR` are not. In this environment
+`GUARDIAN_STATE` is currently absent (section 7's own evidence above),
+so `guardian_get_state()` currently resolves to `NORMAL` and the
+unisolated path is not currently observed to cause a write -- but this
+is a property of the current environment's state, not a guarantee the
+test's own design provides. `python3` being present on `PATH` remains a
+dependency of both the reason-strength check and of `audit_log()`
+itself.
+
+### 8. Not implemented / out of scope this phase
+
+No reconciliation (archive + restart-from-genesis) was performed --
+explicitly out of scope per this phase's own work restriction (policy
+text only, no touching `logs/`, `security/state/`, or `backups/`). No
+`approved_by`-style schema change to `audit_log()`/`audit_log_reconciled`
+(point 5). No change to `verify_audit_log_integrity()`,
+`_handle_audit_log_integrity_alert()`, or any other code in
+`security/lib.sh` -- this phase documents existing behavior and states a
+handling policy on top of it, it does not alter the check itself. Whether
+to formally reconcile the real `broken:1` finding recorded in section 7
+is the user's own next decision, not made here.
