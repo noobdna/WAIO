@@ -57,3 +57,7 @@ reports/
 # addresses) -- same per-deployment-real-data class as reports/ above.
 /RED_TEAM_750_*.md
 /WSNI_*.md
+
+# Root docs/: local-only design notes for this deployment (not part of the
+# public repo). Anchored to the root so other docs/ directories are unaffected.
+/docs/
