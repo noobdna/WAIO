@@ -1,0 +1,125 @@
+{
+  "_comment": "GIW Official Source Registry -- initial Japan-focused seed set. See giw/registry.py for schema/validation and giw/SECURITY.md for the read-only-fetch policy. This file is a STARTER set, not an exhaustive list: individual municipal government URLs are intentionally NOT hard-coded here (there are ~1,700 municipalities in Japan and their page structures change independently); operators should extend the 'municipal' entries below as a real deployment requires, verifying each URL before enabling collection against it. All URLs must be https. 'reliability' is a 0.0-1.0 weight used by confidence.py, not an endorsement.",
+  "sources": [
+    {
+      "source_id": "jp-jpcert",
+      "name": "JPCERT/CC",
+      "url": "https://www.jpcert.or.jp/",
+      "kind": "jpcert",
+      "region": "jp-national",
+      "reliability": 0.95,
+      "official": true,
+      "notes": "Japan Computer Emergency Response Team Coordination Center. Advisory/incident announcements."
+    },
+    {
+      "source_id": "jp-ipa",
+      "name": "IPA (Information-technology Promotion Agency, Japan)",
+      "url": "https://www.ipa.go.jp/",
+      "kind": "ipa",
+      "region": "jp-national",
+      "reliability": 0.9,
+      "official": true,
+      "notes": "Public security advisories and alerts."
+    },
+    {
+      "source_id": "jp-bousai",
+      "name": "Cabinet Office -- Disaster Management (bousai.go.jp)",
+      "url": "https://www.bousai.go.jp/",
+      "kind": "national_gov",
+      "region": "jp-national",
+      "reliability": 0.9,
+      "official": true,
+      "notes": "National-level disaster/incident information portal. Used as a default aggregator pending per-municipality source entries."
+    },
+    {
+      "source_id": "jp-soumu",
+      "name": "Ministry of Internal Affairs and Communications (soumu.go.jp)",
+      "url": "https://www.soumu.go.jp/",
+      "kind": "national_gov",
+      "region": "jp-national",
+      "reliability": 0.85,
+      "official": true,
+      "notes": "Telecom/administrative incident announcements at the national level."
+    },
+    {
+      "source_id": "cloud-aws-health",
+      "name": "AWS Health Dashboard",
+      "url": "https://health.aws.amazon.com/health/status",
+      "kind": "cloud_status",
+      "region": "overseas:global",
+      "reliability": 0.9,
+      "official": true,
+      "notes": "AWS service health status."
+    },
+    {
+      "source_id": "cloud-gcp-status",
+      "name": "Google Cloud Service Health",
+      "url": "https://status.cloud.google.com/",
+      "kind": "cloud_status",
+      "region": "overseas:global",
+      "reliability": 0.9,
+      "official": true,
+      "notes": "Google Cloud service status."
+    },
+    {
+      "source_id": "cloud-azure-status",
+      "name": "Azure Status",
+      "url": "https://azure.status.microsoft/en-us/status",
+      "kind": "cloud_status",
+      "region": "overseas:global",
+      "reliability": 0.9,
+      "official": true,
+      "notes": "Microsoft Azure service status."
+    },
+    {
+      "source_id": "cloud-cloudflare-status",
+      "name": "Cloudflare Status",
+      "url": "https://www.cloudflarestatus.com/",
+      "kind": "cloud_status",
+      "region": "overseas:global",
+      "reliability": 0.85,
+      "official": true,
+      "notes": "Cloudflare network/service status."
+    },
+    {
+      "source_id": "telecom-ntt-east",
+      "name": "NTT East -- Service Status",
+      "url": "https://www.ntt-east.co.jp/",
+      "kind": "telecom_status",
+      "region": "jp-east",
+      "reliability": 0.7,
+      "official": true,
+      "notes": "Top-level domain is stable; the exact status sub-page path changes periodically -- verify the precise path before enabling automated collection."
+    },
+    {
+      "source_id": "telecom-ntt-west",
+      "name": "NTT West -- Service Status",
+      "url": "https://www.ntt-west.co.jp/",
+      "kind": "telecom_status",
+      "region": "jp-west",
+      "reliability": 0.7,
+      "official": true,
+      "notes": "Top-level domain is stable; the exact status sub-page path changes periodically -- verify the precise path before enabling automated collection."
+    },
+    {
+      "source_id": "telecom-kddi",
+      "name": "KDDI -- Service Status",
+      "url": "https://www.kddi.com/",
+      "kind": "telecom_status",
+      "region": "jp-national",
+      "reliability": 0.7,
+      "official": true,
+      "notes": "Top-level domain is stable; the exact status sub-page path changes periodically -- verify the precise path before enabling automated collection."
+    },
+    {
+      "source_id": "telecom-softbank",
+      "name": "SoftBank -- Service Status",
+      "url": "https://www.softbank.jp/",
+      "kind": "telecom_status",
+      "region": "jp-national",
+      "reliability": 0.7,
+      "official": true,
+      "notes": "Top-level domain is stable; the exact status sub-page path changes periodically -- verify the precise path before enabling automated collection."
+    }
+  ]
+}

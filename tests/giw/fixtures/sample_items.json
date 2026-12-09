@@ -1,0 +1,39 @@
+{
+  "items": [
+    {
+      "source_id": "jp-jpcert",
+      "fetched_at": "2026-11-03T09:01:00+00:00",
+      "url": "https://www.jpcert.or.jp/",
+      "title": "都内複数サービスで障害が発生中 2026年11月3日 09時00分",
+      "raw_text": "都内複数サービスで障害が発生中 2026年11月3日 09時00分"
+    },
+    {
+      "source_id": "cloud-aws-health",
+      "fetched_at": "2026-11-03T09:11:00+00:00",
+      "url": "https://health.aws.amazon.com/health/status",
+      "title": "AWS Service outage detected in ap-northeast-1 2026-11-03T09:10:00",
+      "raw_text": "AWS Service outage detected in ap-northeast-1 2026-11-03T09:10:00"
+    },
+    {
+      "source_id": "telecom-ntt-east",
+      "fetched_at": "2026-11-03T14:01:00+00:00",
+      "url": "https://www.ntt-east.co.jp/",
+      "title": "定期点検のため一時停止します 2026年11月3日 14時00分",
+      "raw_text": "定期点検のため一時停止します 2026年11月3日 14時00分"
+    },
+    {
+      "source_id": "telecom-kddi",
+      "fetched_at": "2026-11-03T14:06:00+00:00",
+      "url": "https://www.kddi.com/",
+      "title": "定期点検のため一部エリアでサービス停止 2026年11月3日 14時05分",
+      "raw_text": "定期点検のため一部エリアでサービス停止 2026年11月3日 14時05分"
+    },
+    {
+      "source_id": "jp-ipa",
+      "fetched_at": "2026-10-20T03:00:00+00:00",
+      "url": "https://www.ipa.go.jp/",
+      "title": "脆弱性情報: 単独のアドバイザリ 2026年10月20日 03時00分",
+      "raw_text": "脆弱性情報: 単独のアドバイザリ 2026年10月20日 03時00分"
+    }
+  ]
+}

@@ -4,6 +4,7 @@ security/state/
 backups/
 earth_weather/data/
 fx_validation/data/
+giw/data/
 .claude/
 
 # Public / Private Security Boundary Audit (Phase 29): these hold this
@@ -41,3 +42,12 @@ security/knowledge/*.json
 # closed with -- see that file's own header): it just means nothing is
 # pre-approved yet.
 security/shadow_ai/known_ai_allowlist.conf
+
+# Python bytecode
+__pycache__/
+*.pyc
+
+# reports/: local-only forensic/incident reports (real IOCs, IPs,
+# hostnames, email data) -- same per-deployment-real-data class as the
+# Phase 29 paths above. Never commit to this public repo.
+reports/
