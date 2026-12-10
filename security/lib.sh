@@ -501,27 +501,37 @@ verify_audit_log_integrity() {
   esac
 
   local result="broken:unknown"
-  result="$(python3 -c "
-import hashlib, json, sys
+  result="$(python3 -c "import hashlib, json, sys
 
 log_path, expected_count, expected_hash = sys.argv[1], int(sys.argv[2]), sys.argv[3]
-
 prev_hash = 'genesis'
 count = 0
+chain_started = False
+
 with open(log_path, 'r') as f:
     for lineno, raw in enumerate(f, start=1):
         text = raw.rstrip('\n')
         if not text:
             continue
-        count += 1
         try:
             obj = json.loads(text)
         except Exception:
             print(f'broken:{lineno}')
             sys.exit(0)
+
+        if not chain_started:
+            if 'prev_hash' not in obj:
+                continue
+            if obj.get('prev_hash') != 'genesis':
+                print(f'broken:{lineno}')
+                sys.exit(0)
+            chain_started = True
+
         if obj.get('prev_hash') != prev_hash:
             print(f'broken:{lineno}')
             sys.exit(0)
+
+        count += 1
         prev_hash = hashlib.sha256(text.encode('utf-8')).hexdigest()
 
 if count < expected_count:
