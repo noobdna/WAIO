@@ -371,6 +371,13 @@
       <div class="row" style="margin-top:12px"><span class="label">Delivery confirmed?</span><span class="value not-measured">not measured</span></div>
     </div>
     <div class="panel span-4">
+      <h2>Audit log integrity</h2>
+      <div><span class="badge" id="auditIntegrityBadge">—</span></div>
+      <div class="row" style="margin-top:12px"><span class="label">Result</span><span class="value" id="auditIntegrityResult">—</span></div>
+      <div class="row"><span class="label">Legacy prefix bound?</span><span class="value" id="auditIntegrityPrefixBound">—</span></div>
+      <div class="row"><span class="label">Prefix migration</span><span class="value" id="auditIntegrityMigration">—</span></div>
+    </div>
+    <div class="panel span-4">
       <h2>Security / WAIO / Orchestrate tests</h2>
       <div class="grid" id="testResultsGrid" style="margin-top:4px">
         <div><span class="label">security_test.sh</span><div id="testSecurity" class="value" style="text-align:left">—</div></div>
@@ -709,10 +716,11 @@ function renderStatusUnavailable(reason) {
   banner.textContent = "UNKNOWN";
   banner.className = "badge big-badge unknown";
   document.getElementById("waioStatusNote").textContent = "";
-  ["shutdownBadge", "guardianBadge", "guardianCpBadge", "notifyBadge"].forEach(id =>
+  ["shutdownBadge", "guardianBadge", "guardianCpBadge", "notifyBadge", "auditIntegrityBadge"].forEach(id =>
     badge(document.getElementById(id), "UNKNOWN", "unknown"));
   ["shutdownReason", "shutdownAge", "guardianLastRecovery", "guardianCpBlocking",
-   "guardianCpQuarantined", "testCollectedAt"].forEach(id => { document.getElementById(id).textContent = "—"; });
+   "guardianCpQuarantined", "testCollectedAt", "auditIntegrityResult", "auditIntegrityPrefixBound",
+   "auditIntegrityMigration"].forEach(id => { document.getElementById(id).textContent = "—"; });
   document.getElementById("guardianCpCriticalCounts").innerHTML = "";
   renderTestSuite("testSecurity", null);
   renderTestSuite("testWaio", null);
@@ -864,6 +872,32 @@ function updateIncidentStalenessNotice() {
   }
 }
 
+// status -> [badge text, existing .badge.* class]. Only existing classes.
+const AUDIT_INTEGRITY_BADGES = {
+  verified: ["VERIFIED", "normal"],
+  degraded: ["DEGRADED", "warning"],
+  unverified: ["UNVERIFIED", "unknown"],
+  alert: ["ALERT", "fail"],
+};
+
+function renderAuditIntegrity(ai) {
+  const el = document.getElementById("auditIntegrityBadge");
+  if (!ai) {
+    badge(el, "NOT MEASURED", "unknown");
+    ["auditIntegrityResult", "auditIntegrityPrefixBound", "auditIntegrityMigration"].forEach(id => {
+      document.getElementById(id).textContent = "—";
+    });
+    return;
+  }
+  const b = AUDIT_INTEGRITY_BADGES[ai.status] || ["ALERT", "fail"];
+  badge(el, b[0], b[1]);
+  document.getElementById("auditIntegrityResult").textContent = ai.result;
+  document.getElementById("auditIntegrityPrefixBound").textContent =
+    ai.prefix_bound ? "yes (v2 checkpoint)" : "no (" + ai.checkpoint_format + " checkpoint)";
+  document.getElementById("auditIntegrityMigration").textContent =
+    ai.migration_pending ? "PENDING -- run audit_log_prefix_migrate.sh --check" : "not required";
+}
+
 function renderStatus(data, sourceLabel) {
   document.getElementById("dataSourceStatus").textContent = sourceLabel;
   renderIdentity(data);
@@ -926,6 +960,11 @@ function renderStatus(data, sourceLabel) {
   const n = data.notify;
   badge(document.getElementById("notifyBadge"), n.auto_notify_enabled ? "ENABLED" : "DISABLED",
     n.auto_notify_enabled ? "enabled" : "disabled");
+
+  // Audit log integrity: additive key, may be absent from an older cached
+  // snapshot (rendered as NOT MEASURED, never fabricated). "degraded"
+  // (ok:prefix_unbound) is deliberately NOT shown as VERIFIED.
+  renderAuditIntegrity(data.audit_log_integrity);
 
   const tr = data.test_results;
   if (tr) {

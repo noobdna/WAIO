@@ -386,17 +386,59 @@ audit_log() {
       "$actor_user" "$actor_uid" "$actor_tty" "$actor_ssh_connection"
     return 75   # EX_TEMPFAIL: diverted, NOT chained -- permissive callers must not proceed
   fi
-  local lock_held="true"
+  local rc_append=0
+  _audit_log_append_locked "$ts" "$event_type" "$run_id" "$stage" "$worker" "$destination" "$decision" "$reason" \
+    "$actor_user" "$actor_uid" "$actor_tty" "$actor_ssh_connection" || rc_append=$?
+  _audit_log_lock_release
+  # 74 (EX_IOERR): the lock was held but the event could not be appended
+  # (unwritable log, full disk, JSON build failure). Not chained, so
+  # permissive gates must not pass (restrictive callers use || true).
+  return "$rc_append"
+}
 
-  local checkpoint_content="" checkpoint_count=0 prev_hash="genesis"
+# _audit_log_append_locked TS EVENT_TYPE RUN_ID STAGE WORKER DESTINATION
+#   DECISION REASON ACTOR_USER ACTOR_UID ACTOR_TTY ACTOR_SSH_CONNECTION
+# The body of audit_log(): append one chained line and move the
+# checkpoint. THE CALLER MUST ALREADY HOLD the audit lock -- audit_log()
+# above, or security/audit_log_prefix_migrate.sh, which has to record its
+# binding events in the same locked section as the checkpoint change it
+# makes. Returns 0, or 74 when nothing was appended.
+_audit_log_append_locked() {
+  local ts="$1" event_type="$2" run_id="$3" stage="$4" worker="$5" destination="$6" decision="$7" reason="$8"
+  local actor_user="$9" actor_uid="${10}" actor_tty="${11}" actor_ssh_connection="${12}"
+
+  # Checkpoint formats (security/audit_log_chain.py): v1 "count:hash"
+  # (legacy prefix NOT bound) or v2 "count:hash:prefix_lines:prefix_sha256".
+  # The prefix fields are frozen once the chain has started, so a v2
+  # checkpoint just carries them forward. This writer never upgrades v1 to
+  # v2 -- that is security/audit_log_prefix_migrate.sh's job, run by a
+  # human. The one exception is a brand-new chain (no checkpoint, empty or
+  # absent log): its prefix is provably empty, so it starts as v2 with
+  # prefix_lines=0 and the SHA-256 of zero bytes, and its genesis line
+  # carries "checkpoint_format": "v2" -- chained evidence that this chain
+  # was bound from the start, so stripping the checkpoint back to v1 later
+  # is detected (prefix_downgraded). An unparseable checkpoint restarts
+  # from genesis exactly as before (verify reports it).
+  local checkpoint_content="" checkpoint_count=0 prev_hash="genesis" prefix_suffix="" genesis_marker=""
   if [ -f "$AUDIT_LOG_CHECKPOINT" ]; then
     checkpoint_content="$(cat "$AUDIT_LOG_CHECKPOINT" 2>/dev/null)" || checkpoint_content=""
   fi
-  checkpoint_count="${checkpoint_content%%:*}"
-  case "$checkpoint_count" in
+  local cp_f1="" cp_f2="" cp_f3="" cp_f4="" cp_extra=""
+  IFS=: read -r cp_f1 cp_f2 cp_f3 cp_f4 cp_extra <<< "$checkpoint_content" || true
+  case "$cp_f1" in
     ''|*[!0-9]*) checkpoint_count=0 ;;
-    *) prev_hash="${checkpoint_content#*:}" ;;
+    *)
+      checkpoint_count="$cp_f1"
+      prev_hash="$cp_f2"
+      # Carried verbatim; audit_log_chain.py's write refuses anything that
+      # is not a well-formed v1/v2 value, so garbage here fails loudly.
+      [ -z "$cp_f3$cp_f4$cp_extra" ] || prefix_suffix=":$cp_f3:$cp_f4${cp_extra:+:$cp_extra}"
+      ;;
   esac
+  if [ ! -f "$AUDIT_LOG_CHECKPOINT" ] && [ ! -s "$SECURITY_AUDIT_LOG" ]; then
+    prefix_suffix=":0:$(printf '' | _sha256)"
+    genesis_marker="v2"
+  fi
 
   local line
   line="$(python3 -c "
@@ -414,10 +456,11 @@ print(json.dumps({
     'actor_uid': sys.argv[10],
     'actor_tty': sys.argv[11],
     'actor_ssh_connection': sys.argv[12] or None,
+    **({'checkpoint_format': sys.argv[14]} if sys.argv[14] else {}),
     'prev_hash': sys.argv[13],
 }))
 " "$ts" "$event_type" "$run_id" "$stage" "$worker" "$destination" "$decision" "$reason" \
-    "$actor_user" "$actor_uid" "$actor_tty" "$actor_ssh_connection" "$prev_hash")" || line=""
+    "$actor_user" "$actor_uid" "$actor_tty" "$actor_ssh_connection" "$prev_hash" "$genesis_marker")" || line=""
 
   local write_ok="false"
   if [ -n "$line" ] && printf '%s\n' "$line" >> "$SECURITY_AUDIT_LOG" 2>/dev/null; then
@@ -425,7 +468,12 @@ print(json.dumps({
     local new_hash="" new_count=$((checkpoint_count + 1))
     new_hash="$(printf '%s' "$line" | _sha256)" || new_hash=""
     if [ -n "$new_hash" ]; then
-      printf '%s:%s' "$new_count" "$new_hash" > "$AUDIT_LOG_CHECKPOINT" 2>/dev/null || true
+      # Atomic replace (temp file + fsync + rename): a crash mid-write can
+      # never leave an empty or partial checkpoint, which used to read as
+      # "no checkpoint" and silently drop the protection.
+      python3 "$SECURITY_LIB_DIR/audit_log_chain.py" write "$AUDIT_LOG_CHECKPOINT" \
+        "$new_count:$new_hash$prefix_suffix" 2>/dev/null \
+        || echo "[WAIO] WARNING: audit log checkpoint could not be updated ($AUDIT_LOG_CHECKPOINT) -- the next integrity check will report a mismatch" >&2 || true
     fi
   else
     echo "[WAIO] WARNING: failed to write audit log entry to $SECURITY_AUDIT_LOG (event_type=$event_type) -- the audit trail is incomplete, or the log is not writable" >&2 || true
@@ -433,10 +481,6 @@ print(json.dumps({
       "$ts" "$event_type" "$destination" >> "$AUDIT_LOG_INTEGRITY_ALERTS" 2>/dev/null || true
   fi
 
-  [ "$lock_held" = "true" ] && _audit_log_lock_release
-  # 74 (EX_IOERR): the lock was held but the event could not be appended
-  # (unwritable log, full disk, JSON build failure). Not chained, so
-  # permissive gates must not pass (restrictive callers use || true).
   [ "$write_ok" = "true" ] || return 74
   return 0
 }
@@ -464,12 +508,39 @@ print(json.dumps({
 #                            tail was replaced, or lines were appended
 #                            outside of audit_log()'s own lock-protected
 #                            path)
+#   ok:prefix_unbound       -- the chain verifies, but the checkpoint is
+#                            the old v1 format and the log has a legacy
+#                            prefix, so nothing protects that prefix.
+#                            NOT the same as ok: a degraded state until
+#                            security/audit_log_prefix_migrate.sh binds it
+#   prefix_mismatch         -- v2 checkpoint, and the legacy prefix's line
+#                            count or SHA-256 no longer matches it (a
+#                            prefix line was edited, added, removed or
+#                            reordered, or lines were prepended)
+#   prefix_downgraded       -- v1 checkpoint, but the chain itself records
+#                            that the prefix was bound (genesis line
+#                            "checkpoint_format": "v2", or a chained
+#                            audit_log_prefix_bound event not followed by
+#                            a chained audit_log_prefix_unbound_downgrade):
+#                            the binding was stripped without the tool
+#   prefix_changed          -- v1 checkpoint, and the legacy prefix differs
+#                            from the baseline recorded the first time
+#                            this log verified (last valid
+#                            audit_log_prefix_baseline record in
+#                            AUDIT_LOG_INTEGRITY_ALERTS): a prefix line
+#                            was edited, removed or prepended -- also
+#                            to a log whose prefix was empty. Alerts.
+#                            Trust-on-first-use, and the baseline lives
+#                            outside the chain; a v2 checkpoint is the
+#                            real fix
+#   checkpoint_invalid      -- the checkpoint exists but is neither v1 nor
+#                            v2 (including empty / partially written)
 # Legacy prefix (PR #250): leading JSON-object lines with no prev_hash
 # key (written before chaining existed) are skipped and not counted; the
 # first line with prev_hash must be 'genesis'. After that, a line without
 # prev_hash is broken:N. Any line that is not a JSON object is broken:N.
-# The legacy prefix itself is NOT integrity-protected -- edits there are
-# undetectable. See ARCHITECTURE.md "Audit log legacy unchained prefix".
+# The prefix is integrity-protected only once a v2 checkpoint binds it;
+# see ARCHITECTURE.md "Audit log legacy prefix binding".
 # This is tamper-EVIDENCE, not tamper-PREVENTION or authentication: an
 # attacker with write access to both the log and the checkpoint can, in
 # principle, recompute a fully self-consistent fake chain from scratch.
@@ -495,72 +566,25 @@ verify_audit_log_integrity() {
     return 0
   fi
 
-  local checkpoint_content checkpoint_count checkpoint_hash
-  checkpoint_content="$(cat "$AUDIT_LOG_CHECKPOINT" 2>/dev/null)" || checkpoint_content=""
-  checkpoint_count="${checkpoint_content%%:*}"
-  checkpoint_hash="${checkpoint_content#*:}"
-  case "$checkpoint_count" in
-    ''|*[!0-9]*)
-      if [ "$writable" = "false" ]; then echo "unwritable"; else echo "ok:no_checkpoint"; fi
-      return 0
-      ;;
-  esac
-
+  # Chain walk, prefix binding and checkpoint parsing all live in
+  # security/audit_log_chain.py (one implementation, shared with
+  # security/audit_log_prefix_migrate.sh). A checkpoint that is neither
+  # v1 nor v2 -- including an empty one -- is checkpoint_invalid, no longer
+  # ok:no_checkpoint: a damaged checkpoint must not read as "never had one".
   local result="broken:unknown"
-  result="$(python3 -c "import hashlib, json, sys
-
-log_path, expected_count, expected_hash = sys.argv[1], int(sys.argv[2]), sys.argv[3]
-prev_hash = 'genesis'
-count = 0
-chain_started = False
-
-with open(log_path, 'r') as f:
-    for lineno, raw in enumerate(f, start=1):
-        text = raw.rstrip('\n')
-        if not text:
-            continue
-        try:
-            obj = json.loads(text)
-        except Exception:
-            print(f'broken:{lineno}')
-            sys.exit(0)
-        if not isinstance(obj, dict):
-            print(f'broken:{lineno}')
-            sys.exit(0)
-
-        if not chain_started:
-            if 'prev_hash' not in obj:
-                continue
-            if obj.get('prev_hash') != 'genesis':
-                print(f'broken:{lineno}')
-                sys.exit(0)
-            chain_started = True
-
-        if obj.get('prev_hash') != prev_hash:
-            print(f'broken:{lineno}')
-            sys.exit(0)
-
-        count += 1
-        prev_hash = hashlib.sha256(text.encode('utf-8')).hexdigest()
-
-if count < expected_count:
-    print('truncated')
-elif count != expected_count or prev_hash != expected_hash:
-    print('checkpoint_mismatch')
-else:
-    print('ok')
-" "$SECURITY_AUDIT_LOG" "$checkpoint_count" "$checkpoint_hash" 2>/dev/null)" || result="broken:unknown"
+  result="$(python3 "$SECURITY_LIB_DIR/audit_log_chain.py" verify "$SECURITY_AUDIT_LOG" "$AUDIT_LOG_CHECKPOINT" "$AUDIT_LOG_INTEGRITY_ALERTS" 2>/dev/null)" \
+    || result="broken:unknown"
   [ -n "$result" ] || result="broken:unknown"
 
-  if [ "$writable" = "false" ] && [ "$result" = "ok" ]; then
-    echo "unwritable"
-  else
-    echo "$result"
+  if [ "$writable" = "false" ]; then
+    case "$result" in ok|ok:prefix_unbound) result="unwritable" ;; esac
   fi
+  echo "$result"
 }
 
 # _handle_audit_log_integrity_alert -- calls verify_audit_log_integrity()
-# and, on anything other than "ok"/"ok:no_checkpoint", raises a loud
+# and, on anything other than "ok"/"ok:no_checkpoint"/"ok:prefix_unbound"
+# (the last is recorded once as a degraded notice, see below), raises a loud
 # stderr warning and records the alert to AUDIT_LOG_INTEGRITY_ALERTS (a
 # small side-channel file, deliberately DISTINCT from the main audit
 # log -- chosen specifically so a "the main log is gone/broken/
@@ -575,8 +599,36 @@ else:
 _handle_audit_log_integrity_alert() {
   local result="check_failed"
   result="$(verify_audit_log_integrity)" || result="check_failed"
+  # v1 only: record the legacy prefix baseline the first time the log
+  # verifies (an empty prefix included), from the same bytes the recorder
+  # verifies itself. Afterwards any change to the prefix -- edit, delete,
+  # or a forged line prepended to a log that had none -- is
+  # prefix_changed and alerts below on every run, not just a one-time
+  # notice. See audit_log_chain.py "Prefix baseline".
+  case "$result" in
+    ok|ok:prefix_unbound)
+      python3 "$SECURITY_LIB_DIR/audit_log_chain.py" baseline-init \
+        "$AUDIT_LOG_INTEGRITY_ALERTS" "$SECURITY_AUDIT_LOG" "$AUDIT_LOG_CHECKPOINT" >/dev/null 2>&1 || true
+      ;;
+  esac
   case "$result" in
     ok|ok:no_checkpoint) return 0 ;;
+    ok:prefix_unbound)
+      # Degraded, not violated: the chain verifies but a legacy prefix is
+      # unbound until a human runs security/audit_log_prefix_migrate.sh.
+      # Recorded ONCE to the side channel (deduplicated on event type) so
+      # every waio.sh/recover.sh run does not re-alert or append a chained
+      # violation event; the dashboard keeps showing it as DEGRADED with
+      # migration pending for as long as it lasts.
+      if ! grep -q '"event_type": "audit_log_prefix_unbound"' "$AUDIT_LOG_INTEGRITY_ALERTS" 2>/dev/null; then
+        local ts_u=""
+        ts_u="$(date -u +%Y-%m-%dT%H:%M:%SZ)" || true
+        echo "[WAIO] NOTICE: audit log legacy prefix is not integrity-protected (ok:prefix_unbound) -- run security/audit_log_prefix_migrate.sh --check, then have a human review it (shown once)" >&2 || true
+        printf '{"timestamp": "%s", "event_type": "audit_log_prefix_unbound", "result": "ok:prefix_unbound", "migration_pending": true}\n' "$ts_u" \
+          >> "$AUDIT_LOG_INTEGRITY_ALERTS" 2>/dev/null || true
+      fi
+      return 0
+      ;;
   esac
 
   local ts=""
