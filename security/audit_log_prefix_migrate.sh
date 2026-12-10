@@ -22,6 +22,12 @@ set -uo pipefail
 #   4. verify_audit_log_integrity must now print plain "ok"
 #   5. on trouble: --downgrade, or --restore-checkpoint <backup dir>
 #
+# Rolling the CODE back to a version from before v2 checkpoints: run
+# --downgrade FIRST and confirm the result, then switch the code. Older
+# code writing even one event against a v2 checkpoint breaks the chain
+# for good (see ARCHITECTURE.md "Code rollback"). This also applies to a
+# log this code started from scratch: it is v2 from its first line.
+#
 # prefix_changed (v1 only): the legacy prefix no longer matches the
 # baseline recorded the first time the log verified. Not eligible for
 # --apply. Investigate first (restore the log from a backup if it was

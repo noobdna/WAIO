@@ -13199,5 +13199,33 @@ test-only hook that can only make a run fail.
 
 Tests: `tests/audit_log_prefix_binding_test.sh` (A formats/compat,
 B tampering, C atomicity/concurrency, D migration, E downgrade,
-R restore, K downgrade detection, F alerting, G dashboard) and
-`tests/dashboard_audit_integrity_ui_check.mjs`.
+R restore, K downgrade detection, F alerting, G dashboard, L v1 prefix
+baseline) and `tests/dashboard_audit_integrity_ui_check.mjs`.
+
+### Code rollback: `--downgrade` first, once a checkpoint is v2
+
+Switching a deployment back to code from before this change is NOT
+state-neutral once its checkpoint is v2 -- after `--apply`, and also for
+a log this code started from scratch (a brand-new chain is v2 from its
+first line). Code that predates v2 splits the checkpoint on the first
+`:` only, so it reads the 4-field value as a hash mismatch, and the
+first audit event it writes is chained to that wrong value: the log is
+then `broken:N` for good. `--downgrade` cannot repair that afterwards;
+only the Phase 80/83 archive-and-restart procedure can. (Seen in a
+scratch test: migrated to v2, one event written by the old code,
+`broken:4` under both the old and the new verifier.)
+
+Order for a rollback of a deployment whose checkpoint is v2:
+
+1. Stop the scheduled jobs that write the log, or pick a moment when none
+   runs.
+2. `./security/audit_log_prefix_migrate.sh --downgrade --confirm
+   "<reason>"`, and confirm `verify_audit_log_integrity` prints `ok` or
+   `ok:prefix_unbound` and the checkpoint `format` is `v1`.
+3. Only then switch the code back.
+
+While the checkpoint is still v1 (never migrated, not a new chain), a
+code rollback needs nothing extra: older code ignores the
+`audit_log_prefix_baseline` records in the alerts side channel. A
+deployment runbook that says state files are untouched by a rollback in
+either direction does not hold for this change once a machine is on v2.
