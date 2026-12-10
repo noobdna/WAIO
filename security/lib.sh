@@ -518,6 +518,9 @@ with open(log_path, 'r') as f:
         except Exception:
             print(f'broken:{lineno}')
             sys.exit(0)
+        if not isinstance(obj, dict):
+            print(f'broken:{lineno}')
+            sys.exit(0)
 
         if not chain_started:
             if 'prev_hash' not in obj:

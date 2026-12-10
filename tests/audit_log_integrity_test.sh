@@ -440,6 +440,26 @@ open('$WAIO_AUDIT_LOG', 'w').write('\n'.join(lines[:2]) + '\n')
 "
 assert_eq "I30 result" "truncated" "$(verify)"
 
+echo "[I31] valid JSON that is NOT an object in the legacy prefix is broken:N, not skipped as legacy"
+echo "(regression: 'prev_hash' not in obj is a membership test on a list and a substring test on a str,"
+echo " so [1] and \"hello\" were silently skipped as legacy lines; 123/null raised and gave broken:unknown)"
+for case_json in '[1]' '"hello"' '"xprev_hashx"' '123' 'null' 'true'; do
+  fixture_reset "i31"
+  write_legacy_prefix 1
+  printf '%s\n' "$case_json" >> "$WAIO_AUDIT_LOG"
+  write_n_entries 2 "i31"
+  assert_eq "I31 non-object $case_json at line 2 of the legacy prefix" "broken:2" "$(verify)"
+done
+
+echo "[I32] valid JSON that is NOT an object AFTER the chain has started is broken:N (was broken:unknown)"
+for case_json in '[1]' '"s"' '123' 'null'; do
+  fixture_reset "i32"
+  write_legacy_prefix 1
+  write_n_entries 2 "i32"
+  printf '%s\n' "$case_json" >> "$WAIO_AUDIT_LOG"
+  assert_eq "I32 non-object $case_json appended at line 4 after the chain" "broken:4" "$(verify)"
+done
+
 echo
 echo "=== Regression: the existing recovery-hardening/bypass-detection suite still produces zero spurious integrity violations ==="
 fixture_reset "reg"
