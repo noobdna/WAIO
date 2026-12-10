@@ -351,7 +351,8 @@ rm -rf "$WAIO_AUDIT_LOG_LOCK_DIR"
 echo
 echo "=== Legacy unchained prefix (2026-12-10): entries written before hash chaining existed carry no prev_hash ==="
 echo "(verify_audit_log_integrity skips leading entries without prev_hash; the chain starts at the first entry"
-echo " that has one, which must be 'genesis'. The legacy prefix itself is NOT integrity-protected -- I27 pins that.)"
+echo " that has one, which must be 'genesis'. The prefix is protected only once a v2 checkpoint binds it -- I27 pins both sides;"
+echo " the full v1/v2/migration matrix is tests/audit_log_prefix_binding_test.sh.)"
 
 write_legacy_prefix() {
   # write_legacy_prefix N -- N pre-chain audit entries (valid JSON, no
@@ -367,14 +368,15 @@ with open(sys.argv[1], 'a') as f:
 " "$WAIO_AUDIT_LOG" "$1"
 }
 
-echo "[I25] a legacy prefix followed by a normal chain of audit_log() writes verifies as ok"
+echo "[I25] a legacy prefix followed by a normal chain of audit_log() writes verifies, but as ok:prefix_unbound (v1), never plain ok"
 fixture_reset "i25"
 write_legacy_prefix 3
 write_n_entries 4 "i25"
 assert_eq "I25 log has 3 legacy + 4 chained lines" "7" "$(wc -l < "$WAIO_AUDIT_LOG" | tr -d ' ')"
 assert_eq "I25 first chained line (line 4) has prev_hash 'genesis'" "genesis" \
   "$(python3 -c "import json; print(json.loads(open('$WAIO_AUDIT_LOG').read().splitlines()[3])['prev_hash'])")"
-assert_eq "I25 result" "ok" "$(verify)"
+assert_eq "I25 result (chain verifies; prefix not bound by the v1 checkpoint)" "ok:prefix_unbound" "$(verify)"
+assert_eq "I25 writer did NOT auto-migrate the checkpoint to v2" "v1" "$(python3 security/audit_log_chain.py format "$WAIO_AUDIT_LOG_CHECKPOINT")"
 
 echo "[I26] tampering inside the CHAINED part after a legacy prefix is still detected, at the correct absolute line number"
 fixture_reset "i26"
@@ -390,7 +392,7 @@ open('$WAIO_AUDIT_LOG', 'w').write('\n'.join(lines) + '\n')
 "
 assert_eq "I26 result (broken at line 5, the one following the edited line 4)" "broken:5" "$(verify)"
 
-echo "[I27] KNOWN LIMITATION: editing a legacy (unchained) prefix line is NOT detected -- pinned so any change to this is deliberate"
+echo "[I27] a legacy-prefix edit: undetected but visibly degraded under v1 (ok:prefix_unbound); detected once v2 binds the prefix"
 fixture_reset "i27"
 write_legacy_prefix 3
 write_n_entries 2 "i27"
@@ -402,7 +404,22 @@ obj['reason'] = 'TAMPERED: legacy line edited'
 lines[1] = json.dumps(obj)
 open('$WAIO_AUDIT_LOG', 'w').write('\n'.join(lines) + '\n')
 "
-assert_eq "I27 result (legacy prefix is outside the chain's protection)" "ok" "$(verify)"
+assert_eq "I27a v1: the edit itself is NOT detected, but the result is never plain ok" "ok:prefix_unbound" "$(verify)"
+fixture_reset "i27b"
+write_legacy_prefix 3
+write_n_entries 2 "i27b"
+python3 security/audit_log_chain.py write "$WAIO_AUDIT_LOG_CHECKPOINT" \
+  "$(python3 security/audit_log_chain.py bind "$(cat "$WAIO_AUDIT_LOG_CHECKPOINT")" "$WAIO_AUDIT_LOG")"
+assert_eq "I27b v2 bound: untouched log verifies as plain ok" "ok" "$(verify)"
+python3 -c "
+import json
+lines = open('$WAIO_AUDIT_LOG').read().splitlines()
+obj = json.loads(lines[1])
+obj['reason'] = 'TAMPERED: legacy line edited'
+lines[1] = json.dumps(obj)
+open('$WAIO_AUDIT_LOG', 'w').write('\n'.join(lines) + '\n')
+"
+assert_eq "I27b v2 bound: the same legacy-line edit is now detected" "prefix_mismatch" "$(verify)"
 
 echo "[I28] the first entry carrying prev_hash must be 'genesis' -- a non-genesis chain start after the legacy prefix is broken"
 fixture_reset "i28"

@@ -252,6 +252,15 @@ if [ -f "$RESPONSE60_PATH" ]; then
   RESPONSE60_JSON="$(cat "$RESPONSE60_PATH")"
 fi
 
+# --- Audit log integrity (read-only: verify + checkpoint format) -------
+# ok:prefix_unbound is reported as DEGRADED with migration_pending, never
+# folded into a plain "verified": the chain checks out but a legacy prefix
+# is not protected until security/audit_log_prefix_migrate.sh binds it.
+AUDIT_INTEGRITY_RESULT="$(verify_audit_log_integrity 2>/dev/null)" || AUDIT_INTEGRITY_RESULT="check_failed"
+[ -n "$AUDIT_INTEGRITY_RESULT" ] || AUDIT_INTEGRITY_RESULT="check_failed"
+AUDIT_CHECKPOINT_FORMAT="$(python3 security/audit_log_chain.py format "$AUDIT_LOG_CHECKPOINT" 2>/dev/null)" || AUDIT_CHECKPOINT_FORMAT="unknown"
+[ -n "$AUDIT_CHECKPOINT_FORMAT" ] || AUDIT_CHECKPOINT_FORMAT="unknown"
+
 # --- System identity (WAIO = BLUE / GUARDIAN, Governance & Security
 # Control Plane). Additive "identity" key; read-only. Version: WAIO_VERSION
 # if set, else `git describe` of this checkout, else "unknown". Node:
@@ -271,7 +280,25 @@ def _clean(v):
  shutdown_age, guardian_configured, last_guardian_recovery_at, notify_enabled,
  recent_events_json, test_results_json, response60_json,
  guardian_cp_state, guardian_cp_quarantined_json, guardian_cp_critical_counts_json,
- identity_version, identity_node) = sys.argv[1:18]
+ identity_version, identity_node, audit_integrity_result, audit_checkpoint_format) = sys.argv[1:20]
+
+def _audit_integrity(result, fmt):
+    if result == "ok":
+        status = "verified"
+    elif result == "ok:prefix_unbound":
+        status = "degraded"
+    elif result == "ok:no_checkpoint":
+        status = "unverified"
+    else:
+        status = "alert"
+    return {
+        "result": result,
+        "status": status,
+        "checkpoint_format": fmt,
+        "prefix_bound": fmt == "v2",
+        "migration_pending": fmt == "v1",
+        "note": "verify_audit_log_integrity() at collection time. degraded = the chain verifies but the legacy prefix is not bound (v1 checkpoint); migration_pending = v1 checkpoint, run security/audit_log_prefix_migrate.sh --check and have a human review the prefix.",
+    }
 
 data = {
     "generated_at": generated_at,
@@ -313,6 +340,7 @@ data = {
     "recent_events": json.loads(recent_events_json),
     "test_results": json.loads(test_results_json),
     "response60_latest": json.loads(response60_json),
+    "audit_log_integrity": _audit_integrity(audit_integrity_result, audit_checkpoint_format),
 }
 with open("logs/waio-status-latest.json", "w") as f:
     json.dump(data, f, indent=2, ensure_ascii=False)
@@ -321,7 +349,8 @@ with open("logs/waio-status-latest.json", "w") as f:
   "$SHUTDOWN_AGE_SECONDS" "$GUARDIAN_CONFIGURED" "$LAST_GUARDIAN_RECOVERY_AT" "$NOTIFY_AUTO_ENABLED" \
   "$RECENT_EVENTS_JSON" "$TEST_RESULTS_JSON" "$RESPONSE60_JSON" \
   "$GUARDIAN_CP_STATE" "$GUARDIAN_CP_QUARANTINED_JSON" "$GUARDIAN_CP_CRITICAL_COUNTS_JSON" \
-  "$WAIO_IDENTITY_VERSION" "$WAIO_IDENTITY_NODE"
+  "$WAIO_IDENTITY_VERSION" "$WAIO_IDENTITY_NODE" \
+  "$AUDIT_INTEGRITY_RESULT" "$AUDIT_CHECKPOINT_FORMAT"
 
 echo "[COLLECT STATUS] WAIO status: $WAIO_STATUS"
 echo "[COLLECT STATUS] Written to logs/waio-status-latest.json"

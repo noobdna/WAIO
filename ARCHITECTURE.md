@@ -12983,13 +12983,18 @@ means.
    boolean), is `broken:N` at that line, in the prefix and in the chain
    alike.
 
-### Known limitation: the legacy prefix is NOT integrity-protected
+### Limitation under a v1 checkpoint: the legacy prefix is NOT integrity-protected
 
-Nothing hashes the legacy lines, so any edit, insertion, deletion, or
-reordering *within the legacy prefix* goes undetected: the result stays
-`ok`. An attacker with write access can also prepend new
-"legacy-looking" object lines (no `prev_hash`) before the chain start,
-and they will be accepted. What the prefix is still bounded by:
+(Superseded for v2 checkpoints by "Audit log legacy prefix binding"
+below; still true for every deployment whose checkpoint is v1.)
+
+With a v1 (`count:hash`) checkpoint nothing hashes the legacy lines, so
+any edit, insertion, deletion, or reordering *within the legacy prefix*
+goes undetected, and an attacker with write access can prepend new
+"legacy-looking" object lines (no `prev_hash`) before the chain start.
+Since the binding change, such a log verifies as `ok:prefix_unbound`,
+never as plain `ok`, so the gap is visible (dashboard: DEGRADED,
+migration pending). What the prefix is still bounded by:
 
 - it must sit entirely before the chain's `genesis` line (rule 3);
 - every line in it must still be a JSON object (rule 4);
@@ -12999,16 +13004,130 @@ and they will be accepted. What the prefix is still bounded by:
 
 Consequences for handling, on top of Phase 108:
 
-- Legacy-prefix contents are **unverified evidence**. A report, incident
-  write-up, or dashboard panel that cites a legacy-prefix line must say
-  so; an `ok` result does not vouch for those lines.
-- Where the legacy lines themselves matter as evidence, Phase 80/83's
+- Under v1, legacy-prefix contents are **unverified evidence**. A report,
+  incident write-up, or dashboard panel that cites a legacy-prefix line
+  must say so; `ok:prefix_unbound` does not vouch for those lines.
+- Binding (below) protects the prefix from the moment of migration on; it
+  cannot prove what the prefix looked like before that. Where the legacy
+  lines themselves matter as evidence from earlier, Phase 80/83's
   reconciliation (archive the full log with a recorded hash, restart from
-  true genesis) remains the stronger option, because it fixes the legacy
-  content at a known point in time.
-- `tests/audit_log_integrity_test.sh` I27 pins this limitation (an edited
-  legacy line verifies as `ok`). If legacy-prefix protection is ever
-  added, I27 is expected to fail and must be changed deliberately, with
-  this section updated in the same change.
+  true genesis) remains the stronger option.
+- `tests/audit_log_integrity_test.sh` I27 pins both sides: I27a (v1) an
+  edited legacy line verifies as `ok:prefix_unbound`; I27b (v2) the same
+  edit is `prefix_mismatch`.
 
 Tests: `tests/audit_log_integrity_test.sh` I25-I32.
+
+## Audit log legacy prefix binding (2026-12-10, stacked on PR #250): v2 checkpoint, migration, recovery
+
+Binds the legacy prefix to the checkpoint, so that edits to it are
+detected. One implementation: `security/audit_log_chain.py` (used by
+`security/lib.sh` and the migration tool).
+
+### Checkpoint formats and compatibility
+
+| State | Content | Meaning |
+|---|---|---|
+| none | no file | unchanged (`ok:no_checkpoint` / `missing`) |
+| v1 | `count:hash` | prefix **not bound** (uninitialised) |
+| v2 | `count:hash:prefix_lines:prefix_sha256` | prefix bound |
+| invalid | anything else, incl. empty | `checkpoint_invalid` (alerts) |
+
+`count`/`prefix_lines` are decimal without leading zeros; `hash`/
+`prefix_sha256` are 64 lowercase hex. The version is the field count, on
+purpose with no `v2:` tag: pre-v2 code reads a tagged value as "no
+checkpoint" (silent), but an untagged 4-field value as a hash mismatch
+(loud). Rolling the code back past this change therefore requires
+`--downgrade` first; otherwise the old verifier reports
+`checkpoint_mismatch` and the old writer breaks the chain at the next
+write.
+
+`audit_log()` carries v2 prefix fields forward unchanged and **never
+upgrades v1 to v2**. The only automatic v2 is a brand-new chain (no
+checkpoint and an empty or absent log), whose prefix is provably empty:
+`prefix_lines=0`, `prefix_sha256` = SHA-256 of zero bytes
+(`e3b0c442...b855`). That "empty prefix" is distinct from v1
+("uninitialised"): prepending a line is `prefix_mismatch` under the
+former and only `ok:prefix_unbound` under the latter.
+
+Previously an unparseable checkpoint verified as `ok:no_checkpoint`; it
+is now `checkpoint_invalid`, because an empty or partial checkpoint (the
+old non-atomic writer could leave one after a crash) must not read as
+"never had one".
+
+### Prefix definition
+
+The log is read as raw bytes and split on `\n` only. The chain start
+line is the first non-empty line that parses as a JSON object with a
+`prev_hash` key. The prefix range is byte 0 up to, not including, the
+first byte of that line (the whole file if there is none).
+`prefix_lines` is the number of `\n` bytes in the range; blank lines
+count. `prefix_sha256` is the SHA-256 of exactly those bytes, with no
+normalisation (a whitespace-only edit is a mismatch).
+
+### Results
+
+Precedence: `checkpoint_invalid` > `broken:N` > `prefix_mismatch` >
+`truncated` > `checkpoint_mismatch` > `ok:prefix_unbound` > `ok`.
+`unwritable` still replaces `ok` and `ok:prefix_unbound` when the log or
+its directory is not writable.
+
+### Atomicity and concurrency
+
+Every checkpoint write is temp file in the same directory, `fsync`,
+`os.replace`, directory `fsync`: readers see the old or the new content,
+never a partial file. A failed replace leaves the old checkpoint and
+warns on stderr; the next check reports `checkpoint_mismatch`. All
+checkpoint writes (`audit_log()` and the migration tool) hold the
+existing `AUDIT_LOG_LOCK_DIR` lock. The verifier stays lock-free and
+read-only; it can still report a false `checkpoint_mismatch` if it runs
+in the middle of a write (pre-existing, unchanged).
+
+### Alerting and dashboard
+
+`_handle_audit_log_integrity_alert` treats `ok:prefix_unbound` as
+degraded, not violated: one stderr notice and one
+`audit_log_prefix_unbound` record in the side channel (deduplicated on
+event type), no `audit_log_integrity_violation`, nothing appended to the
+chain. Every other non-ok result alerts on every run, as before.
+`dashboard/collect_status.sh` adds `audit_log_integrity` (`result`,
+`status` = verified / degraded / unverified / alert, `checkpoint_format`,
+`prefix_bound`, `migration_pending` = checkpoint is v1), and the
+dashboard shows DEGRADED with migration PENDING for as long as that
+lasts. An unknown status renders as ALERT.
+
+### Migration (`security/audit_log_prefix_migrate.sh`)
+
+Never runs automatically and never modifies the log. Sequence, by a
+human on the deployment itself, only after this change is merged and
+deployed:
+
+1. `--check --show-prefix` (read-only, takes no lock). Exit 1 and
+   NOT ELIGIBLE unless the checkpoint is v1 and the result is `ok` or
+   `ok:prefix_unbound`. **If not eligible, stop**; use Phase 80/83
+   reconciliation instead.
+2. A human reviews every prefix line printed.
+3. `--apply --confirm "<reason>" --expect-prefix-lines N
+   --expect-prefix-sha256 H`, with N/H from step 1. Under the lock it
+   re-checks v1 + verifiable, refuses if the prefix differs from the
+   reviewed values, copies the log and checkpoint to
+   `backups/audit-prefix-migration/<UTC>-apply-<pid>/` with a SHA-256
+   manifest (copies re-hashed, then made read-only), writes v2
+   atomically, and requires plain `ok` afterwards, restoring the v1
+   checkpoint otherwise. Then it records `audit_log_prefix_bound`.
+4. `verify_audit_log_integrity` must print `ok`. Keep the backup
+   directory and its manifest local; do not publish them.
+5. On trouble: `--downgrade --confirm` (v2 -> v1; refuses unless the log
+   verifies `ok`, so it cannot hide a mismatch) or
+   `--restore-checkpoint <backup dir> --confirm` (checks the manifest;
+   puts the previous checkpoint back if the restored one does not verify,
+   e.g. because the log has moved on since the backup).
+
+Exit codes: 0 done / nothing to do, 1 refused (nothing changed), 2 usage,
+75 lock not acquired. `WAIO_AUDIT_MIGRATE_FAULT=post_verify` is a
+test-only hook that can only make a run fail.
+
+Tests: `tests/audit_log_prefix_binding_test.sh` (A formats/compat,
+B tampering, C atomicity/concurrency, D migration, E downgrade,
+R restore, F alerting, G dashboard) and
+`tests/dashboard_audit_integrity_ui_check.mjs`.

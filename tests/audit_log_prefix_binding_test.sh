@@ -1,0 +1,574 @@
+#!/bin/bash
+set -uo pipefail
+
+# tests/audit_log_prefix_binding_test.sh -- the legacy-prefix binding of
+# the main audit log (v2 checkpoint), its migration tool, alert handling
+# and dashboard visibility. See ARCHITECTURE.md "Audit log legacy prefix
+# binding", security/audit_log_chain.py, security/audit_log_prefix_migrate.sh.
+#
+#   A  checkpoint formats and backward compatibility (v1 / v2 / invalid)
+#   B  prefix definition and tampering under v2 (edit / delete / insert /
+#      reorder / prepend / blank line / truncation / deletion)
+#   C  atomic checkpoint writes and concurrent writers
+#   D  migration --check / --apply (eligibility, refusals, backup, fault restore)
+#   E  --downgrade
+#   R  --restore-checkpoint (recovery from a backup)
+#   F  alert handling (_handle_audit_log_integrity_alert)
+#   G  dashboard visibility (collect_status.sh JSON + index.html render)
+#
+# Fixture-only: every path is redirected into a mktemp directory via the
+# WAIO_* overrides. Never touches logs/security-audit.jsonl, security/state/
+# or backups/ of this checkout (G writes logs/waio-status-latest.json, as
+# every collect_status test does).
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$SCRIPT_DIR"
+
+PASS=0
+FAIL=0
+declare -a FAILURES=()
+
+assert_eq() {
+  local label="$1" expected="$2" actual="$3"
+  if [ "$expected" = "$actual" ]; then
+    PASS=$((PASS + 1)); echo "  PASS: $label"
+  else
+    FAIL=$((FAIL + 1)); FAILURES+=("$label (expected='$expected' actual='$actual')")
+    echo "  FAIL: $label (expected='$expected' actual='$actual')"
+  fi
+}
+
+assert_contains() {
+  local label="$1" haystack="$2" needle="$3"
+  if [[ "$haystack" == *"$needle"* ]]; then
+    PASS=$((PASS + 1)); echo "  PASS: $label"
+  else
+    FAIL=$((FAIL + 1)); FAILURES+=("$label (expected to contain '$needle')")
+    echo "  FAIL: $label (expected to contain '$needle', got: $haystack)"
+  fi
+}
+
+FIXTURE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/waio-audit-prefix-binding-test.XXXXXX")"
+trap 'chmod -R u+w "$FIXTURE_DIR" 2>/dev/null; rm -rf "$FIXTURE_DIR"' EXIT
+
+EMPTY_SHA="e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+CHAIN="security/audit_log_chain.py"
+MIGRATE="./security/audit_log_prefix_migrate.sh"
+
+fixture_reset() {
+  local d="$FIXTURE_DIR/${1//[^A-Za-z0-9_-]/_}"
+  chmod -R u+w "$d" 2>/dev/null; rm -rf "$d"; mkdir -p "$d/state"
+  export WAIO_AUDIT_LOG="$d/audit.jsonl"
+  export WAIO_AUDIT_LOG_CHECKPOINT="$d/state/checkpoint"
+  export WAIO_AUDIT_INTEGRITY_ALERTS="$d/alerts.jsonl"
+  export WAIO_AUDIT_LOG_LOCK_DIR="$d/lock"
+  export WAIO_SHUTDOWN_LOCK="$d/SHUTDOWN.lock"
+  export WAIO_GUARDIAN_STATE_FILE="$d/GUARDIAN_STATE"
+  export WAIO_GUARDIAN_QUARANTINE_FILE="$d/GUARDIAN_QUARANTINE"
+  export WAIO_GUARDIAN_CRITICAL_EVENTS_FILE="$d/GUARDIAN_CRITICAL_EVENTS"
+  export WAIO_AUDIT_MIGRATION_BACKUP_ROOT="$d/backups"
+  unset WAIO_AUDIT_MIGRATE_FAULT
+}
+
+write_legacy() {
+  python3 -c "
+import json, sys
+with open(sys.argv[1], 'a') as f:
+    for i in range(int(sys.argv[2])):
+        f.write(json.dumps({'timestamp': '2026-01-01T00:00:0%dZ' % (i % 10), 'event_type': 'legacy_event',
+                            'run_id': 'legacy-%d' % i, 'reason': 'pre-chain entry %d' % i}) + '\n')
+" "$WAIO_AUDIT_LOG" "$1"
+}
+
+write_n() {
+  local j
+  for ((j = 1; j <= $1; j++)); do
+    bash -c 'source security/lib.sh; audit_log test_event "run-$1" 1 TESTWORKER testdest allowed "entry $1"' _ "$j"
+  done
+}
+
+verify() { bash -c 'source security/lib.sh; verify_audit_log_integrity'; }
+fmt() { python3 "$CHAIN" format "$WAIO_AUDIT_LOG_CHECKPOINT"; }
+cpc() { cat "$WAIO_AUDIT_LOG_CHECKPOINT" 2>/dev/null; }
+field() { cpc | cut -d: -f"$1"; }
+sum_of() { if [ -f "$1" ]; then _sha "$1"; else echo absent; fi; }
+_sha() { python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$1"; }
+
+# edit_lines PY_EXPR -- rewrites the fixture log; `lines` is the list of
+# lines (no trailing newlines) and must be reassigned by the expression.
+edit_lines() {
+  python3 -c "
+lines = open('$WAIO_AUDIT_LOG').read().split('\n')[:-1]
+$1
+open('$WAIO_AUDIT_LOG', 'w').write(''.join(l + '\n' for l in lines))
+"
+}
+
+# bound_fixture NAME LEGACY CHAINED -- legacy prefix + chain, then a
+# reviewed --apply (expectations taken from --check's own prefix values).
+bound_fixture() {
+  fixture_reset "$1"
+  write_legacy "$2"
+  write_n "$3"
+  local info p_lines p_sha
+  info="$(python3 "$CHAIN" prefix "$WAIO_AUDIT_LOG")"
+  read -r p_lines p_sha _ <<< "$info"
+  "$MIGRATE" --apply --confirm "test $1" --expect-prefix-lines "$p_lines" --expect-prefix-sha256 "$p_sha" >/dev/null 2>&1
+}
+
+apply_reviewed() {
+  local p_lines p_sha
+  read -r p_lines p_sha _ <<< "$(python3 "$CHAIN" prefix "$WAIO_AUDIT_LOG")"
+  "$MIGRATE" --apply --confirm "$1" --expect-prefix-lines "$p_lines" --expect-prefix-sha256 "$p_sha"
+}
+
+echo "=== A: checkpoint formats and backward compatibility ==="
+
+echo "[A1] a brand-new chain (no checkpoint, empty log) starts as v2 with an EMPTY prefix (0 lines, SHA-256 of zero bytes)"
+fixture_reset a1
+write_n 3
+assert_eq "A1 format" "v2" "$(fmt)"
+assert_eq "A1 prefix_lines" "0" "$(field 3)"
+assert_eq "A1 prefix_sha256 is the empty-input hash" "$EMPTY_SHA" "$(field 4)"
+assert_eq "A1 verify" "ok" "$(verify)"
+
+echo "[A2] legacy lines already present at the first write -> v1 (unbound), never silently bound"
+fixture_reset a2
+write_legacy 2
+write_n 3
+assert_eq "A2 format" "v1" "$(fmt)"
+assert_eq "A2 verify is degraded, not ok" "ok:prefix_unbound" "$(verify)"
+
+echo "[A3] v1 with an EMPTY prefix (pre-existing deployment, chain from line 1) verifies as plain ok, stays v1 across writes"
+fixture_reset a3
+write_n 2
+python3 "$CHAIN" write "$WAIO_AUDIT_LOG_CHECKPOINT" "$(field 1):$(field 2)"
+assert_eq "A3 format v1" "v1" "$(fmt)"
+assert_eq "A3 verify" "ok" "$(verify)"
+write_n 2
+assert_eq "A3 writer kept v1 (no automatic migration)" "v1" "$(fmt)"
+assert_eq "A3 count advanced" "4" "$(field 1)"
+assert_eq "A3 verify after writes" "ok" "$(verify)"
+
+echo "[A4] empty prefix (v2 0:e3b0...) vs uninitialised (v1) are distinguishable: the same prepend is caught only under v2"
+fixture_reset a4v1
+write_n 2
+python3 "$CHAIN" write "$WAIO_AUDIT_LOG_CHECKPOINT" "$(field 1):$(field 2)"
+edit_lines "lines = ['{\"event_type\": \"forged\"}'] + lines"
+assert_eq "A4 v1 + prepended line: visible as degraded" "ok:prefix_unbound" "$(verify)"
+fixture_reset a4v2
+write_n 2
+edit_lines "lines = ['{\"event_type\": \"forged\"}'] + lines"
+assert_eq "A4 v2 (empty prefix bound) + prepended line: detected" "prefix_mismatch" "$(verify)"
+
+echo "[A5] a v2 checkpoint's prefix fields are carried forward unchanged by every write"
+bound_fixture a5 3 2
+P3="$(field 3)"; P4="$(field 4)"
+write_n 3
+assert_eq "A5 still v2" "v2" "$(fmt)"
+assert_eq "A5 prefix_lines unchanged" "$P3" "$(field 3)"
+assert_eq "A5 prefix_sha256 unchanged" "$P4" "$(field 4)"
+assert_eq "A5 verify" "ok" "$(verify)"
+
+echo "[A6] malformed checkpoints are checkpoint_invalid -- never read as 'no checkpoint'"
+H="$(printf x | python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')"
+UPPER="$(printf '%s' "$H" | tr 'a-f' 'A-F')"
+for bad in "" "abc" "5" "5:zz" "5:$H:1" "5:$H:1:$H:9" "5:$H:x:$H" "5:$UPPER" "-1:$H" "05:$H" "5:$H:1:short"; do
+  fixture_reset a6
+  write_n 1
+  printf '%s' "$bad" > "$WAIO_AUDIT_LOG_CHECKPOINT"
+  assert_eq "A6 '$bad' -> checkpoint_invalid" "checkpoint_invalid" "$(verify)"
+done
+
+echo "[A7] rollback compatibility: code that predates v2 reads a v2 checkpoint as a hash MISMATCH (loud), not as 'no checkpoint'"
+bound_fixture a7 2 2
+OLD_COUNT="$(cpc)"; OLD_COUNT="${OLD_COUNT%%:*}"
+OLD_HASH="$(cpc)"; OLD_HASH="${OLD_HASH#*:}"
+case "$OLD_COUNT" in ''|*[!0-9]*) OLD_VIEW="no_checkpoint" ;; *) OLD_VIEW="numeric" ;; esac
+assert_eq "A7 old parser still sees a numeric count (so it does not fall back to ok:no_checkpoint)" "numeric" "$OLD_VIEW"
+assert_eq "A7 old parser's 'hash' is not the real last-line hash (so it reports checkpoint_mismatch)" "different" \
+  "$([ "$OLD_HASH" != "$(field 2)" ] && echo different || echo same)"
+
+echo
+echo "=== B: prefix definition and tampering under v2 ==="
+
+echo "[B1] the bound values are exactly: lines before the genesis line, SHA-256 of those exact bytes"
+bound_fixture b1 3 2
+EXPECT_SHA="$(python3 -c "
+import hashlib
+data = open('$WAIO_AUDIT_LOG', 'rb').read()
+print(hashlib.sha256(b''.join(data.split(b'\n')[i] + b'\n' for i in range(3))).hexdigest())")"
+assert_eq "B1 verify" "ok" "$(verify)"
+assert_eq "B1 prefix_lines = 3" "3" "$(field 3)"
+assert_eq "B1 prefix_sha256 = SHA-256 of the first 3 lines' bytes incl. newlines" "$EXPECT_SHA" "$(field 4)"
+
+tamper_case() {
+  local label="$1" expr="$2" expected="${3:-prefix_mismatch}"
+  bound_fixture "b-$label" 3 3
+  edit_lines "$expr"
+  assert_eq "B $label" "$expected" "$(verify)"
+}
+tamper_case "edit a legacy line" "lines[1] = lines[1].replace('pre-chain entry 1', 'TAMPERED')"
+tamper_case "delete a legacy line" "del lines[1]"
+tamper_case "insert a line inside the prefix" "lines.insert(2, '{\"event_type\": \"forged\"}')"
+tamper_case "reorder legacy lines" "lines[0], lines[1] = lines[1], lines[0]"
+tamper_case "prepend a forged line" "lines = ['{\"event_type\": \"forged\"}'] + lines"
+tamper_case "insert a blank line in the prefix" "lines.insert(1, '')"
+tamper_case "delete the whole prefix" "lines = lines[3:]"
+tamper_case "whitespace-only change in a legacy line" "lines[0] = lines[0].replace(', ', ',', 1)"
+tamper_case "edit a CHAINED line" "lines[4] = lines[4].replace('entry 2', 'TAMPERED')" "broken:6"
+tamper_case "truncate the chain tail" "lines = lines[:-1]" "truncated"
+tamper_case "delete every chained line, keep the prefix" "lines = lines[:3]" "truncated"
+
+echo "[B2] deleting the whole log under a v2 checkpoint is 'missing'"
+bound_fixture b2 2 2
+rm -f "$WAIO_AUDIT_LOG"
+assert_eq "B2 verify" "missing" "$(verify)"
+
+echo "[B3] a final line without a trailing newline is part of the hashed bytes (whole-file prefix when no chain exists)"
+fixture_reset b3
+printf '%s\n%s' '{"event_type": "legacy_a"}' '{"event_type": "legacy_b"}' > "$WAIO_AUDIT_LOG"
+read -r B3_LINES B3_SHA B3_START <<< "$(python3 "$CHAIN" prefix "$WAIO_AUDIT_LOG")"
+assert_eq "B3 prefix_lines counts newline bytes only" "1" "$B3_LINES"
+assert_eq "B3 no chain start" "0" "$B3_START"
+assert_eq "B3 hash covers the unterminated last line too" "$(_sha "$WAIO_AUDIT_LOG")" "$B3_SHA"
+
+echo
+echo "=== C: atomic checkpoint writes and concurrent writers ==="
+
+echo "[C1] no temporary checkpoint files are left behind after writes"
+fixture_reset c1
+write_n 5
+assert_eq "C1 only the checkpoint in its directory" "checkpoint" "$(ls -A "$(dirname "$WAIO_AUDIT_LOG_CHECKPOINT")")"
+
+echo "[C2] if the atomic replace cannot happen, the old checkpoint stays intact (never empty/partial) and the gap is reported loudly"
+fixture_reset c2
+write_n 2
+C2_BEFORE="$(cpc)"
+chmod 0555 "$(dirname "$WAIO_AUDIT_LOG_CHECKPOINT")"
+C2_ERR="$(bash -c 'source security/lib.sh; audit_log test_event c2 1 W d allowed "while the state dir is read-only"' 2>&1 >/dev/null)"
+chmod 0755 "$(dirname "$WAIO_AUDIT_LOG_CHECKPOINT")"
+assert_eq "C2 checkpoint byte-for-byte unchanged" "$C2_BEFORE" "$(cpc)"
+assert_contains "C2 writer warned that the checkpoint was not updated" "$C2_ERR" "checkpoint could not be updated"
+assert_eq "C2 verify reports the gap (not ok, not no_checkpoint)" "checkpoint_mismatch" "$(verify)"
+
+echo "[C3] the checkpoint writer refuses malformed content and leaves the file as it was"
+fixture_reset c3
+write_n 1
+C3_BEFORE="$(cpc)"
+RC=0; python3 "$CHAIN" write "$WAIO_AUDIT_LOG_CHECKPOINT" "1:not-a-hash" 2>/dev/null || RC=$?
+assert_eq "C3 refused (exit 2)" "2" "$RC"
+assert_eq "C3 checkpoint unchanged" "$C3_BEFORE" "$(cpc)"
+
+echo "[C4] 12 concurrent writers on a bound (v2) log: chain stays valid and the prefix binding survives"
+bound_fixture c4 3 1
+P3="$(field 3)"; P4="$(field 4)"
+for i in $(seq 1 12); do
+  bash -c 'source security/lib.sh; audit_log test_event "c4-$1" 1 W d allowed "parallel $1"' _ "$i" &
+done
+wait
+assert_eq "C4 verify" "ok" "$(verify)"
+assert_eq "C4 still v2" "v2" "$(fmt)"
+assert_eq "C4 prefix_lines preserved" "$P3" "$(field 3)"
+assert_eq "C4 prefix_sha256 preserved" "$P4" "$(field 4)"
+assert_eq "C4 no temp files left" "checkpoint" "$(ls -A "$(dirname "$WAIO_AUDIT_LOG_CHECKPOINT")")"
+
+echo "[C5] --apply while another process holds the audit lock: gives up with 75, changes nothing"
+fixture_reset c5
+write_legacy 2
+write_n 2
+C5_BEFORE="$(cpc)"
+mkdir -p "$WAIO_AUDIT_LOG_LOCK_DIR"
+printf '%s\n' "$$" > "$WAIO_AUDIT_LOG_LOCK_DIR/holder.pid"
+RC=0; ( export WAIO_AUDIT_LOG_LOCK_MAX_WAIT=2; apply_reviewed "c5" ) >/dev/null 2>&1 || RC=$?
+rm -rf "$WAIO_AUDIT_LOG_LOCK_DIR"
+assert_eq "C5 exit 75" "75" "$RC"
+assert_eq "C5 checkpoint unchanged" "$C5_BEFORE" "$(cpc)"
+assert_eq "C5 no backup taken" "absent" "$([ -d "$WAIO_AUDIT_MIGRATION_BACKUP_ROOT" ] && echo present || echo absent)"
+
+echo
+echo "=== D: migration --check / --apply ==="
+
+echo "[D1] --check is read-only and reports ELIGIBLE for a verifiable v1 log"
+fixture_reset d1
+write_legacy 3
+write_n 2
+LOG_BEFORE="$(sum_of "$WAIO_AUDIT_LOG")"; CP_BEFORE="$(sum_of "$WAIO_AUDIT_LOG_CHECKPOINT")"
+RC=0; D1_OUT="$("$MIGRATE" --check --show-prefix 2>&1)" || RC=$?
+assert_eq "D1 exit 0" "0" "$RC"
+assert_contains "D1 eligible" "$D1_OUT" "ELIGIBLE"
+assert_contains "D1 shows every prefix line for review (line 3)" "$D1_OUT" "pre-chain entry 2"
+assert_eq "D1 log unchanged" "$LOG_BEFORE" "$(sum_of "$WAIO_AUDIT_LOG")"
+assert_eq "D1 checkpoint unchanged" "$CP_BEFORE" "$(sum_of "$WAIO_AUDIT_LOG_CHECKPOINT")"
+assert_eq "D1 no lock left, no backup made" "none" \
+  "$([ -e "$WAIO_AUDIT_LOG_LOCK_DIR" ] || [ -e "$WAIO_AUDIT_MIGRATION_BACKUP_ROOT" ] && echo some || echo none)"
+
+apply_with_reviewed() {
+  "$MIGRATE" --apply --confirm x --expect-prefix-lines "$RL" --expect-prefix-sha256 "$RS"
+}
+
+refusal_case() {
+  # refusal_case LABEL SETUP_EXPR REASON CMD... -- SETUP_EXPR runs after a
+  # legacy-2 + chain-2 v1 fixture, and RL/RS hold the prefix values a human
+  # reviewed BEFORE it ran. The command must refuse (exit 1) with REASON on
+  # stderr and leave log, checkpoint and backup root untouched.
+  local label="$1" setup="$2" reason="$3"; shift 3
+  fixture_reset "d-$label"
+  write_legacy 2
+  write_n 2
+  read -r RL RS _ <<< "$(python3 "$CHAIN" prefix "$WAIO_AUDIT_LOG")"
+  eval "$setup"
+  local lb cb rc=0 err
+  lb="$(sum_of "$WAIO_AUDIT_LOG")"; cb="$(sum_of "$WAIO_AUDIT_LOG_CHECKPOINT")"
+  err="$("$@" 2>&1 >/dev/null)" || rc=$?
+  assert_eq "D refuse [$label] exit 1" "1" "$rc"
+  assert_contains "D refuse [$label] reason" "$err" "$reason"
+  assert_eq "D refuse [$label] log unchanged" "$lb" "$(sum_of "$WAIO_AUDIT_LOG")"
+  assert_eq "D refuse [$label] checkpoint unchanged" "$cb" "$(sum_of "$WAIO_AUDIT_LOG_CHECKPOINT")"
+  assert_eq "D refuse [$label] no backup" "absent" "$([ -d "$WAIO_AUDIT_MIGRATION_BACKUP_ROOT" ] && echo present || echo absent)"
+}
+refusal_case "check on a broken chain" "edit_lines \"lines[2] = lines[2].replace('entry 1', 'X')\"" \
+  "NOT ELIGIBLE: checkpoint=v1 result=broken:4" "$MIGRATE" --check
+refusal_case "apply without --confirm" ":" "needs --confirm" \
+  "$MIGRATE" --apply --expect-prefix-lines 2 --expect-prefix-sha256 "$EMPTY_SHA"
+refusal_case "apply without expectations" ":" "needs --expect-prefix-lines" "$MIGRATE" --apply --confirm x
+refusal_case "apply: prefix changed after review" "edit_lines \"lines[0] = lines[0].replace('entry 0', 'X')\"" \
+  "not the one that was reviewed" apply_with_reviewed
+refusal_case "apply on a broken chain" "edit_lines \"lines[2] = lines[2].replace('entry 1', 'X')\"" \
+  "integrity result is broken:4" apply_with_reviewed
+refusal_case "apply on a truncated log" "edit_lines 'lines = lines[:-1]'" \
+  "integrity result is truncated" apply_with_reviewed
+refusal_case "apply on a checkpoint mismatch" "python3 $CHAIN write \$WAIO_AUDIT_LOG_CHECKPOINT \"2:$EMPTY_SHA\"" \
+  "integrity result is checkpoint_mismatch" apply_with_reviewed
+refusal_case "apply on an invalid checkpoint" "printf garbage > \$WAIO_AUDIT_LOG_CHECKPOINT" \
+  "checkpoint format is invalid" apply_with_reviewed
+refusal_case "apply with no checkpoint" "rm -f \$WAIO_AUDIT_LOG_CHECKPOINT" \
+  "no checkpoint" apply_with_reviewed
+
+echo "[D2] --apply on a reviewed, verifiable v1 log: v2, plain ok, verified backup, event recorded"
+fixture_reset d2
+write_legacy 3
+write_n 2
+LOG_BEFORE="$(sum_of "$WAIO_AUDIT_LOG")"; CP_BEFORE="$(sum_of "$WAIO_AUDIT_LOG_CHECKPOINT")"
+RC=0; apply_reviewed "d2 reviewed" >/dev/null 2>&1 || RC=$?
+assert_eq "D2 exit 0" "0" "$RC"
+assert_eq "D2 format" "v2" "$(fmt)"
+assert_eq "D2 verify" "ok" "$(verify)"
+BK="$(ls -d "$WAIO_AUDIT_MIGRATION_BACKUP_ROOT"/*-apply-* 2>/dev/null | head -1)"
+assert_eq "D2 one backup directory" "1" "$(ls -d "$WAIO_AUDIT_MIGRATION_BACKUP_ROOT"/* 2>/dev/null | wc -l | tr -d ' ')"
+assert_eq "D2 backup log is the pre-migration log" "$LOG_BEFORE" "$(sum_of "$BK/security-audit.jsonl")"
+assert_eq "D2 backup checkpoint is the pre-migration (v1) checkpoint" "$CP_BEFORE" "$(sum_of "$BK/checkpoint")"
+assert_eq "D2 manifest matches the copies" "ok" "$(cd "$BK" && python3 -c '
+import hashlib
+ok = all(hashlib.sha256(open(n, "rb").read()).hexdigest() == h for h, n in (l.split() for l in open("MANIFEST.sha256")))
+print("ok" if ok else "bad")')"
+assert_eq "D2 backup files are read-only" "400" "$(python3 -c 'import os,stat,sys; print(oct(stat.S_IMODE(os.stat(sys.argv[1]).st_mode))[2:])' "$BK/checkpoint")"
+assert_contains "D2 audit_log_prefix_bound event recorded in the chain" "$(tail -1 "$WAIO_AUDIT_LOG")" '"event_type": "audit_log_prefix_bound"'
+assert_eq "D2 the migration never rewrote the log (old content is a byte prefix of the new)" "yes" \
+  "$(python3 -c 'import sys; a=open(sys.argv[1],"rb").read(); b=open(sys.argv[2],"rb").read(); print("yes" if b.startswith(a) else "no")' "$BK/security-audit.jsonl" "$WAIO_AUDIT_LOG")"
+
+echo "[D3] --apply on an already-bound (v2) checkpoint is a no-op"
+CP_BEFORE="$(cpc)"
+RC=0; "$MIGRATE" --apply --confirm again --expect-prefix-lines 3 --expect-prefix-sha256 "$EMPTY_SHA" >/dev/null 2>&1 || RC=$?
+assert_eq "D3 exit 0" "0" "$RC"
+assert_eq "D3 checkpoint unchanged" "$CP_BEFORE" "$(cpc)"
+
+echo "[D4] post-migration verification failure restores the v1 checkpoint byte-for-byte"
+fixture_reset d4
+write_legacy 2
+write_n 2
+CP_BEFORE="$(cpc)"
+RC=0; ( export WAIO_AUDIT_MIGRATE_FAULT=post_verify; apply_reviewed d4 ) >/dev/null 2>&1 || RC=$?
+assert_eq "D4 exit 1" "1" "$RC"
+assert_eq "D4 v1 checkpoint restored exactly" "$CP_BEFORE" "$(cpc)"
+assert_eq "D4 verify back to degraded" "ok:prefix_unbound" "$(verify)"
+assert_eq "D4 no bound event recorded" "0" "$(grep -c audit_log_prefix_bound "$WAIO_AUDIT_LOG")"
+
+echo
+echo "=== E: --downgrade ==="
+
+echo "[E1] v2 -> v1 round trip: downgrade, then re-apply"
+bound_fixture e1 2 2
+RC=0; "$MIGRATE" --downgrade --confirm "e1 rollback" >/dev/null 2>&1 || RC=$?
+assert_eq "E1 downgrade exit 0" "0" "$RC"
+assert_eq "E1 format v1" "v1" "$(fmt)"
+assert_eq "E1 verify degraded" "ok:prefix_unbound" "$(verify)"
+assert_contains "E1 downgrade recorded" "$(tail -1 "$WAIO_AUDIT_LOG")" '"event_type": "audit_log_prefix_unbound_downgrade"'
+assert_eq "E1 downgrade backup taken" "1" "$(ls -d "$WAIO_AUDIT_MIGRATION_BACKUP_ROOT"/*-downgrade-* 2>/dev/null | wc -l | tr -d ' ')"
+RC=0; apply_reviewed "e1 re-apply" >/dev/null 2>&1 || RC=$?
+assert_eq "E1 re-apply exit 0" "0" "$RC"
+assert_eq "E1 verify ok again" "ok" "$(verify)"
+
+echo "[E2] downgrade refuses without --confirm, and on a tampered (prefix_mismatch) log"
+bound_fixture e2 2 2
+CP_BEFORE="$(cpc)"
+RC=0; "$MIGRATE" --downgrade >/dev/null 2>&1 || RC=$?
+assert_eq "E2 no confirm -> exit 1" "1" "$RC"
+edit_lines "lines[0] = lines[0].replace('entry 0', 'X')"
+RC=0; "$MIGRATE" --downgrade --confirm x >/dev/null 2>&1 || RC=$?
+assert_eq "E2 tampered -> exit 1 (downgrading must not hide the mismatch)" "1" "$RC"
+assert_eq "E2 checkpoint unchanged" "$CP_BEFORE" "$(cpc)"
+assert_eq "E2 still prefix_mismatch" "prefix_mismatch" "$(verify)"
+
+echo "[E3] downgrade post-check failure puts the v2 checkpoint back; downgrade on v1 is a no-op"
+bound_fixture e3 2 2
+CP_BEFORE="$(cpc)"
+RC=0; WAIO_AUDIT_MIGRATE_FAULT=post_verify "$MIGRATE" --downgrade --confirm x >/dev/null 2>&1 || RC=$?
+assert_eq "E3 exit 1" "1" "$RC"
+assert_eq "E3 v2 checkpoint restored" "$CP_BEFORE" "$(cpc)"
+fixture_reset e3b
+write_legacy 1
+write_n 1
+CP_BEFORE="$(cpc)"
+RC=0; "$MIGRATE" --downgrade --confirm x >/dev/null 2>&1 || RC=$?
+assert_eq "E3 v1 downgrade exit 0" "0" "$RC"
+assert_eq "E3 v1 unchanged" "$CP_BEFORE" "$(cpc)"
+
+echo
+echo "=== R: --restore-checkpoint ==="
+
+echo "[R1] recovery: a failed migration left a current backup; the checkpoint is later damaged; restore brings it back"
+fixture_reset r1
+write_legacy 2
+write_n 2
+( export WAIO_AUDIT_MIGRATE_FAULT=post_verify; apply_reviewed r1 ) >/dev/null 2>&1
+BK="$(ls -d "$WAIO_AUDIT_MIGRATION_BACKUP_ROOT"/*-apply-* | head -1)"
+printf 'garbage' > "$WAIO_AUDIT_LOG_CHECKPOINT"
+assert_eq "R1 damaged checkpoint is reported" "checkpoint_invalid" "$(verify)"
+RC=0; "$MIGRATE" --restore-checkpoint "$BK" --confirm "r1 recovery" >/dev/null 2>&1 || RC=$?
+assert_eq "R1 restore exit 0" "0" "$RC"
+BK_CP="$(cat "$BK/checkpoint")"
+assert_eq "R1 checkpoint continues from the backup (exactly one more entry: the restore event)" "$(( ${BK_CP%%:*} + 1 ))" "$(field 1)"
+assert_eq "R1 verify" "ok:prefix_unbound" "$(verify)"
+assert_contains "R1 restore recorded" "$(tail -1 "$WAIO_AUDIT_LOG")" '"event_type": "audit_log_checkpoint_restored"'
+
+echo "[R2] a stale backup (the log moved on) is refused and the current checkpoint is put back"
+bound_fixture r2 2 2
+BK="$(ls -d "$WAIO_AUDIT_MIGRATION_BACKUP_ROOT"/*-apply-* | head -1)"
+CP_BEFORE="$(cpc)"
+RC=0; "$MIGRATE" --restore-checkpoint "$BK" --confirm "r2" >/dev/null 2>&1 || RC=$?
+assert_eq "R2 exit 1" "1" "$RC"
+assert_eq "R2 current checkpoint put back" "$CP_BEFORE" "$(cpc)"
+assert_eq "R2 verify still ok" "ok" "$(verify)"
+
+echo "[R3] a backup whose checkpoint does not match its manifest is refused; --confirm is required"
+bound_fixture r3 2 2
+BK="$(ls -d "$WAIO_AUDIT_MIGRATION_BACKUP_ROOT"/*-apply-* | head -1)"
+CP_BEFORE="$(cpc)"
+RC=0; "$MIGRATE" --restore-checkpoint "$BK" >/dev/null 2>&1 || RC=$?
+assert_eq "R3 no confirm -> exit 1" "1" "$RC"
+chmod u+w "$BK/checkpoint"; printf '9:%s' "$EMPTY_SHA" > "$BK/checkpoint"
+RC=0; "$MIGRATE" --restore-checkpoint "$BK" --confirm r3 >/dev/null 2>&1 || RC=$?
+assert_eq "R3 tampered backup -> exit 1" "1" "$RC"
+assert_eq "R3 checkpoint unchanged" "$CP_BEFORE" "$(cpc)"
+
+echo
+echo "=== F: alert handling ==="
+
+alert() { bash -c 'source security/lib.sh; _handle_audit_log_integrity_alert' 2>&1 >/dev/null; }
+
+echo "[F1] ok:prefix_unbound: one notice, recorded once to the side channel; no violation, nothing appended to the chain"
+fixture_reset f1
+write_legacy 2
+write_n 2
+LINES_BEFORE="$(wc -l < "$WAIO_AUDIT_LOG" | tr -d ' ')"
+F1_ERR1="$(alert)"; F1_ERR2="$(alert)"; F1_ERR3="$(alert)"
+assert_contains "F1 first run prints the notice" "$F1_ERR1" "ok:prefix_unbound"
+assert_eq "F1 later runs are silent" "" "$F1_ERR2$F1_ERR3"
+assert_eq "F1 exactly one prefix_unbound record" "1" "$(grep -c '"event_type": "audit_log_prefix_unbound"' "$WAIO_AUDIT_INTEGRITY_ALERTS")"
+assert_eq "F1 no integrity_violation record" "0" "$(grep -c audit_log_integrity_violation "$WAIO_AUDIT_INTEGRITY_ALERTS")"
+assert_eq "F1 chain not appended to" "$LINES_BEFORE" "$(wc -l < "$WAIO_AUDIT_LOG" | tr -d ' ')"
+assert_eq "F1 still degraded (the notice did not change the state)" "ok:prefix_unbound" "$(verify)"
+
+echo "[F2] verified ok: no record, no output"
+bound_fixture f2 2 2
+assert_eq "F2 silent" "" "$(alert)"
+assert_eq "F2 no side-channel file" "absent" "$([ -f "$WAIO_AUDIT_INTEGRITY_ALERTS" ] && echo present || echo absent)"
+
+echo "[F3] prefix_mismatch and checkpoint_invalid alert as violations, on every run"
+bound_fixture f3 2 2
+edit_lines "lines[0] = lines[0].replace('entry 0', 'X')"
+F3_ERR="$(alert)"; alert >/dev/null
+assert_contains "F3 warning names the result" "$F3_ERR" "prefix_mismatch"
+assert_eq "F3 two violation records (not deduplicated)" "2" "$(grep -c '"result": "prefix_mismatch"' "$WAIO_AUDIT_INTEGRITY_ALERTS")"
+assert_contains "F3 violation also chained into the main log" "$(grep audit_log_integrity_violation "$WAIO_AUDIT_LOG" | head -1)" "prefix_mismatch"
+fixture_reset f3b
+write_n 1
+printf '' > "$WAIO_AUDIT_LOG_CHECKPOINT"
+alert >/dev/null
+assert_contains "F3 empty checkpoint alerts as checkpoint_invalid" "$(cat "$WAIO_AUDIT_INTEGRITY_ALERTS")" '"result": "checkpoint_invalid"'
+
+echo "[F4] after migration the degraded notice stops applying: verified ok is silent"
+fixture_reset f4
+write_legacy 2
+write_n 2
+alert >/dev/null
+apply_reviewed f4 >/dev/null 2>&1
+assert_eq "F4 silent after migration" "" "$(alert)"
+assert_eq "F4 still one historical notice, no violation" "1:0" \
+  "$(grep -c audit_log_prefix_unbound "$WAIO_AUDIT_INTEGRITY_ALERTS"):$(grep -c audit_log_integrity_violation "$WAIO_AUDIT_INTEGRITY_ALERTS")"
+
+echo
+echo "=== G: dashboard visibility ==="
+
+STATUS_PATH="logs/waio-status-latest.json"
+ai_get() {
+  python3 -c "
+import json
+d = json.load(open('$STATUS_PATH'))['audit_log_integrity']
+print(json.dumps(d['$1']) if not isinstance(d['$1'], str) else d['$1'])" 2>/dev/null
+}
+collect() { ./dashboard/collect_status.sh >/dev/null 2>&1; }
+
+echo "[G1] degraded (v1, legacy prefix): status degraded, migration pending, never 'verified'"
+fixture_reset g1
+write_legacy 2
+write_n 2
+collect
+assert_eq "G1 result" "ok:prefix_unbound" "$(ai_get result)"
+assert_eq "G1 status" "degraded" "$(ai_get status)"
+assert_eq "G1 migration_pending" "true" "$(ai_get migration_pending)"
+assert_eq "G1 prefix_bound" "false" "$(ai_get prefix_bound)"
+
+echo "[G2] after migration: verified, prefix bound, nothing pending"
+apply_reviewed g1 >/dev/null 2>&1
+collect
+assert_eq "G2 status" "verified" "$(ai_get status)"
+assert_eq "G2 checkpoint_format" "v2" "$(ai_get checkpoint_format)"
+assert_eq "G2 migration_pending" "false" "$(ai_get migration_pending)"
+
+echo "[G3] tampered prefix: alert"
+edit_lines "lines[0] = lines[0].replace('entry 0', 'X')"
+collect
+assert_eq "G3 result" "prefix_mismatch" "$(ai_get result)"
+assert_eq "G3 status" "alert" "$(ai_get status)"
+
+echo "[G4] collect_status.sh only reads: log and checkpoint unchanged by a collection"
+fixture_reset g4
+write_legacy 1
+write_n 1
+LOG_BEFORE="$(sum_of "$WAIO_AUDIT_LOG")"; CP_BEFORE="$(sum_of "$WAIO_AUDIT_LOG_CHECKPOINT")"
+collect
+assert_eq "G4 log unchanged" "$LOG_BEFORE" "$(sum_of "$WAIO_AUDIT_LOG")"
+assert_eq "G4 checkpoint unchanged" "$CP_BEFORE" "$(sum_of "$WAIO_AUDIT_LOG_CHECKPOINT")"
+
+echo "[G5] dashboard/index.html renders the panel (Node + DOM stub)"
+if command -v node >/dev/null 2>&1; then
+  if node tests/dashboard_audit_integrity_ui_check.mjs >/dev/null 2>&1; then
+    PASS=$((PASS + 1)); echo "  PASS: G5 dashboard_audit_integrity_ui_check.mjs"
+  else
+    FAIL=$((FAIL + 1)); FAILURES+=("G5 dashboard_audit_integrity_ui_check.mjs (run it directly for details)")
+    echo "  FAIL: G5 dashboard_audit_integrity_ui_check.mjs"
+  fi
+else
+  echo "  SKIP: G5 node not found on PATH"
+fi
+
+echo
+echo "=== Summary: $PASS passed, $FAIL failed ==="
+if [ "$FAIL" -gt 0 ]; then
+  echo "Failures:"
+  for f in "${FAILURES[@]}"; do echo "  - $f"; done
+  exit 1
+fi
+exit 0
