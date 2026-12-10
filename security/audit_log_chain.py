@@ -41,8 +41,32 @@ checkpoint whose latest chained evidence says "bound" is
 prefix_downgraded: someone stripped the binding without the tool.
 Lines in the unchained prefix never count as evidence.
 
+Prefix baseline (v1 only, until a human migrates to v2): the first time
+security/lib.sh's integrity handler sees a v1 log verify (ok or
+ok:prefix_unbound), it appends an "audit_log_prefix_baseline" record --
+prefix_lines and prefix_sha256 of the very bytes it verified -- to the
+integrity alerts side channel (WAIO_AUDIT_INTEGRITY_ALERTS). From then
+on a v1 log whose prefix differs from the LAST valid baseline record is
+prefix_changed, which alerts like any other violation. This covers a v1
+log with an empty prefix too: a forged line prepended to it no longer
+passes as a one-time ok:prefix_unbound notice. Limits: the baseline is
+trust-on-first-use, and it lives outside the chain -- deleting or
+rewriting the alerts file resets it (a fresh one-time notice then shows
+again). Only security/audit_log_prefix_migrate.sh --rebaseline replaces
+a baseline on purpose. A v2 checkpoint binds the prefix itself and
+ignores the baseline.
+
 Subcommands (all print one line to stdout):
-  verify LOG CHECKPOINT_FILE   -> verification token (see verify())
+  verify LOG CHECKPOINT_FILE [ALERTS_FILE]
+                               -> verification token (see verify()); with
+                                  ALERTS_FILE, a v1 prefix is compared to
+                                  its recorded baseline
+  baseline ALERTS_FILE         -> "<prefix_lines> <prefix_sha256>" | none
+  baseline-init ALERTS_FILE LOG CHECKPOINT_FILE
+                               -> recorded <lines> | exists | skip:<why>
+  baseline-append ALERTS_FILE PREFIX_LINES PREFIX_SHA256 REASON
+                               -> recorded <lines> (rebaseline; no checks
+                                  beyond field syntax -- the caller checks)
   format CHECKPOINT_FILE       -> none | v1 | v2 | invalid
   prefix LOG                   -> "<prefix_lines> <prefix_sha256> <chain_start_lineno|0>"
   bind CHECKPOINT_CONTENT LOG  -> v2 content for a v1 checkpoint (no write)
@@ -55,11 +79,13 @@ import os
 import re
 import sys
 import tempfile
+import time
 
 EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 MIGRATE_STAGE = "audit_log_prefix_migrate"
 BOUND_EVENT = "audit_log_prefix_bound"
 DOWNGRADE_EVENT = "audit_log_prefix_unbound_downgrade"
+BASELINE_EVENT = "audit_log_prefix_baseline"
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 _DEC = re.compile(r"(0|[1-9][0-9]*)")
 
@@ -146,15 +172,61 @@ def scan(data):
             "chain_start": chain_start, "bound": bound}
 
 
-def verify(log_path, checkpoint_content):
+def read_baseline(alerts_path):
+    """(prefix_lines, prefix_sha256) of the LAST well-formed baseline
+    record in the alerts side channel, or None. Lines that are not JSON,
+    not objects, of another event type or with malformed fields are
+    skipped, so garbage appended after a valid record cannot erase it."""
+    try:
+        with open(alerts_path, "rb") as f:
+            data = f.read()
+    except OSError:
+        return None
+    found = None
+    for raw in data.split(b"\n"):
+        try:
+            obj = json.loads(raw.decode("utf-8"))
+        except Exception:
+            continue
+        if not isinstance(obj, dict) or obj.get("event_type") != BASELINE_EVENT:
+            continue
+        lines, sha = obj.get("prefix_lines"), obj.get("prefix_sha256")
+        if (isinstance(lines, int) and not isinstance(lines, bool) and lines >= 0
+                and isinstance(sha, str) and _HEX64.fullmatch(sha)):
+            found = (lines, sha)
+    return found
+
+
+def append_baseline(alerts_path, prefix_lines, prefix_sha256, source, reason=""):
+    """One baseline record, appended with a single write."""
+    if (not isinstance(prefix_lines, int) or prefix_lines < 0
+            or not _HEX64.fullmatch(prefix_sha256 or "")):
+        raise ValueError("malformed baseline")
+    record = {"timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+              "event_type": BASELINE_EVENT, "checkpoint_format": "v1",
+              "prefix_lines": prefix_lines, "prefix_sha256": prefix_sha256,
+              "source": source}
+    if reason:
+        record["reason"] = reason
+    with open(alerts_path, "a") as f:
+        f.write(json.dumps(record) + "\n")
+
+
+def verify(log_path, checkpoint_content, baseline=None):
+    with open(log_path, "rb") as f:
+        data = f.read()
+    return verify_data(data, checkpoint_content, baseline)
+
+
+def verify_data(data, checkpoint_content, baseline=None):
     """Token, in precedence order:
     checkpoint_invalid > broken:N > prefix_mismatch > prefix_downgraded >
-    truncated > checkpoint_mismatch > ok:prefix_unbound > ok."""
+    truncated > checkpoint_mismatch > prefix_changed > ok:prefix_unbound > ok.
+    baseline: (prefix_lines, prefix_sha256) from read_baseline(), or None;
+    used for v1 checkpoints only."""
     cp = parse_checkpoint(checkpoint_content)
     if cp["format"] == "invalid":
         return "checkpoint_invalid"
-    with open(log_path, "rb") as f:
-        data = f.read()
     s = scan(data)
     if s["broken"] is not None:
         return "broken:%d" % s["broken"]
@@ -167,6 +239,9 @@ def verify(log_path, checkpoint_content):
         return "truncated"
     if s["count"] != cp["count"] or s["last_hash"] != cp["hash"]:
         return "checkpoint_mismatch"
+    if (cp["format"] == "v1" and baseline is not None
+            and (s["prefix_lines"], s["prefix_sha256"]) != tuple(baseline)):
+        return "prefix_changed"
     if cp["format"] == "v1" and s["prefix_end"] > 0:
         return "ok:prefix_unbound"
     return "ok"
@@ -216,9 +291,38 @@ def write_checkpoint_atomic(path, content):
 def main(argv):
     cmd = argv[1] if len(argv) > 1 else ""
     try:
-        if cmd == "verify" and len(argv) == 4:
+        if cmd == "verify" and len(argv) in (4, 5):
             content = read_checkpoint(argv[3])
-            print(verify(argv[2], "" if content is None else content))
+            baseline = read_baseline(argv[4]) if len(argv) == 5 else None
+            print(verify(argv[2], "" if content is None else content, baseline))
+        elif cmd == "baseline" and len(argv) == 3:
+            b = read_baseline(argv[2])
+            print("none" if b is None else "%d %s" % b)
+        elif cmd == "baseline-init" and len(argv) == 5:
+            # Records the first baseline from the SAME bytes it verifies, so
+            # a prefix changed between a verify and this call cannot become
+            # the baseline unnoticed.
+            content = read_checkpoint(argv[4])
+            fmt = "none" if content is None else parse_checkpoint(content)["format"]
+            if fmt != "v1":
+                print("skip:%s" % fmt)
+            elif read_baseline(argv[2]) is not None:
+                print("exists")
+            else:
+                with open(argv[3], "rb") as f:
+                    data = f.read()
+                result = verify_data(data, content)
+                if result not in ("ok", "ok:prefix_unbound"):
+                    print("skip:%s" % result)
+                else:
+                    s = scan(data)
+                    append_baseline(argv[2], s["prefix_lines"], s["prefix_sha256"], "first_seen")
+                    print("recorded %d" % s["prefix_lines"])
+        elif cmd == "baseline-append" and len(argv) == 6:
+            if not _DEC.fullmatch(argv[3]):
+                raise ValueError("malformed prefix_lines")
+            append_baseline(argv[2], int(argv[3]), argv[4], "rebaseline", argv[5])
+            print("recorded %s" % argv[3])
         elif cmd == "format" and len(argv) == 3:
             content = read_checkpoint(argv[2])
             print("none" if content is None else parse_checkpoint(content)["format"])

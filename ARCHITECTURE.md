@@ -13069,7 +13069,7 @@ normalisation (a whitespace-only edit is a mismatch).
 
 Precedence: `checkpoint_invalid` > `broken:N` > `prefix_mismatch` >
 `prefix_downgraded` > `truncated` > `checkpoint_mismatch` >
-`ok:prefix_unbound` > `ok`.
+`prefix_changed` > `ok:prefix_unbound` > `ok`.
 
 ### Downgrade detection (`prefix_downgraded`)
 
@@ -13100,6 +13100,40 @@ reconciliation; there is deliberately no tool path that re-binds over it.
 `unwritable` still replaces `ok` and `ok:prefix_unbound` when the log or
 its directory is not writable.
 
+### v1 prefix baseline (`prefix_changed`)
+
+Until a machine is migrated to v2, nothing in the checkpoint covers the
+prefix. Without more, a v1 log would turn every prefix edit, deletion,
+or a forged line prepended to a log that had NO legacy lines (which
+`master` reports as `broken:1`) into `ok:prefix_unbound`: one notice,
+then silence. So the integrity handler records a baseline:
+
+- The first time `_handle_audit_log_integrity_alert` sees a v1 log verify
+  (`ok` or `ok:prefix_unbound`), it appends one
+  `audit_log_prefix_baseline` record (`prefix_lines`, `prefix_sha256`) to
+  the side channel `AUDIT_LOG_INTEGRITY_ALERTS`, taken from the same
+  bytes it verifies (`audit_log_chain.py baseline-init`). An empty
+  prefix is recorded too.
+- `verify_audit_log_integrity` compares a v1 log's prefix with the last
+  well-formed baseline record; a difference is `prefix_changed`, which
+  alerts on every run and shows as ALERT on the dashboard. Malformed
+  records are ignored, so appended garbage cannot erase a baseline.
+- `--check` reports `prefix_changed` as NOT ELIGIBLE, and `--apply`
+  refuses it. After investigating (restore the log from a backup if it
+  was tampered), a human can accept an explained change with
+  `--rebaseline --confirm "<reason>" --expect-prefix-lines N
+  --expect-prefix-sha256 H`. It runs under the audit lock, takes a
+  backup, appends a new baseline record and chains an
+  `audit_log_prefix_rebaselined` event; then migrate as usual.
+- A v2 checkpoint ignores the baseline; the checkpoint binds the prefix.
+
+Limits: the baseline is trust-on-first-use (a change made before the
+first handler run becomes the baseline), and it lives outside the chain:
+deleting or rewriting the alerts file resets it, after which the
+one-time notice shows again. It narrows the window until migration; it
+does not replace it. Migrate every v1 machine, including those with an
+empty prefix (`--apply` with 0 prefix lines needs no line review).
+
 ### Atomicity and concurrency
 
 Every checkpoint write is temp file in the same directory, `fsync`,
@@ -13117,7 +13151,8 @@ in the middle of a write (pre-existing, unchanged).
 degraded, not violated: one stderr notice and one
 `audit_log_prefix_unbound` record in the side channel (deduplicated on
 event type), no `audit_log_integrity_violation`, nothing appended to the
-chain. Every other non-ok result alerts on every run, as before.
+chain. Every other non-ok result, `prefix_changed` included, alerts on
+every run, as before.
 `dashboard/collect_status.sh` adds `audit_log_integrity` (`result`,
 `status` = verified / degraded / unverified / alert, `checkpoint_format`,
 `prefix_bound`, `migration_pending` = checkpoint is v1), and the

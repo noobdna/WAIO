@@ -22,6 +22,14 @@ set -uo pipefail
 #   4. verify_audit_log_integrity must now print plain "ok"
 #   5. on trouble: --downgrade, or --restore-checkpoint <backup dir>
 #
+# prefix_changed (v1 only): the legacy prefix no longer matches the
+# baseline recorded the first time the log verified. Not eligible for
+# --apply. Investigate first (restore the log from a backup if it was
+# tampered). Only if the change is explained, a human accepts it with
+#   --rebaseline --confirm "<reason>" --expect-prefix-lines N --expect-prefix-sha256 H
+# (N and H from --check), which records a new baseline and chains an
+# audit_log_prefix_rebaselined event; then --check / --apply as above.
+#
 # Backups land in backups/audit-prefix-migration/ (gitignored) unless
 # WAIO_AUDIT_MIGRATION_BACKUP_ROOT is set. Their manifests contain hashes
 # of real evidence: keep them local, never publish them.
@@ -42,7 +50,7 @@ CHAIN_PY="$SECURITY_LIB_DIR/audit_log_chain.py"
 BACKUP_ROOT="${WAIO_AUDIT_MIGRATION_BACKUP_ROOT:-$SECURITY_LIB_DIR/../backups/audit-prefix-migration}"
 
 usage() {
-  sed -n '4,33p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2
+  sed -n '4,/^# only make a migration fail/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2
   exit 2
 }
 
@@ -52,6 +60,7 @@ while [ $# -gt 0 ]; do
     --check) MODE="check" ;;
     --apply) MODE="apply" ;;
     --downgrade) MODE="downgrade" ;;
+    --rebaseline) MODE="rebaseline" ;;
     --restore-checkpoint) MODE="restore"; RESTORE_DIR="${2:-}"; shift ;;
     --confirm) CONFIRM="${2:-}"; shift ;;
     --expect-prefix-lines) EXPECT_LINES="${2:-}"; shift ;;
@@ -139,6 +148,7 @@ case "$MODE" in
     INFO="$(prefix_info)" || INFO="unavailable"
     say "checkpoint format : $FORMAT"
     say "integrity result  : $RESULT"
+    [ "$FORMAT" = "v1" ] && say "recorded baseline : $(python3 "$CHAIN_PY" baseline "$AUDIT_LOG_INTEGRITY_ALERTS")"
     if [ "${INFO%% *}" != "$INFO" ]; then
       read -r P_LINES P_SHA P_START <<< "$INFO"
       say "prefix_lines      : $P_LINES"
@@ -200,6 +210,10 @@ PY
         say "  $0 --apply --confirm \"<reason>\" --expect-prefix-lines $P_LINES --expect-prefix-sha256 $P_SHA"
         exit 0
         ;;
+      v1:prefix_changed)
+        echo "[MIGRATE] NOT ELIGIBLE: the legacy prefix differs from its recorded baseline (prefix_changed) -- stop; investigate with --show-prefix and restore the log from a backup if it was tampered. Only for an explained change: --rebaseline --confirm \"<reason>\" --expect-prefix-lines $P_LINES --expect-prefix-sha256 $P_SHA" >&2
+        exit 1
+        ;;
       *) echo "[MIGRATE] NOT ELIGIBLE: checkpoint=$FORMAT result=$RESULT -- stop; do not migrate (see ARCHITECTURE.md)" >&2; exit 1 ;;
     esac
     ;;
@@ -237,6 +251,38 @@ PY
     drop_lock
     say "DONE: checkpoint is now v2 and verifies as $(verify_audit_log_integrity)"
     say "backup: $BACKUP (keep local; do not publish its manifest)"
+    ;;
+
+  rebaseline)
+    [ -n "$CONFIRM" ] || refuse "--rebaseline needs --confirm \"<reason>\""
+    [ -n "$EXPECT_LINES" ] && [ -n "$EXPECT_SHA" ] \
+      || refuse "--rebaseline needs --expect-prefix-lines and --expect-prefix-sha256 from a reviewed --check"
+    take_lock
+    FORMAT="$(cp_format)"
+    [ "$FORMAT" = "v1" ] || refuse "checkpoint format is $FORMAT -- the baseline is only used with a v1 checkpoint"
+    RESULT="$(verify_audit_log_integrity)"
+    [ "$RESULT" = "prefix_changed" ] \
+      || refuse "integrity result is $RESULT -- --rebaseline only accepts an explained prefix_changed"
+    INFO="$(prefix_info)" || refuse "prefix scan failed: $INFO"
+    read -r P_LINES P_SHA _ <<< "$INFO"
+    [ "$P_LINES" = "$EXPECT_LINES" ] && [ "$P_SHA" = "$EXPECT_SHA" ] \
+      || refuse "the prefix is not the one that was reviewed (now $P_LINES lines) -- run --check again"
+    BACKUP="$(make_backup rebaseline)" || refuse "backup failed -- nothing changed"
+    python3 "$CHAIN_PY" baseline-append "$AUDIT_LOG_INTEGRITY_ALERTS" "$P_LINES" "$P_SHA" "$CONFIRM" >/dev/null \
+      || refuse "could not record the new baseline -- nothing changed (backup: $BACKUP)"
+    AFTER="$(post_verify)"
+    case "$AFTER" in
+      ok|ok:prefix_unbound) ;;
+      *) echo "[MIGRATE] FAILED: after the new baseline the check is $AFTER -- the baseline record stays (append-only); investigate before anything else (backup: $BACKUP)" >&2; exit 1 ;;
+    esac
+    if ! append_locked "audit_log_prefix_rebaselined" "rebaselined" \
+        "legacy prefix baseline replaced ($P_LINES lines); reason: $CONFIRM; backup: $(basename "$BACKUP")"; then
+      say "WARNING: rebaselined, but the audit_log_prefix_rebaselined event could not be chained; investigate why the log is not writable"
+    fi
+    drop_lock
+    say "DONE: new baseline recorded; the log now verifies as $(verify_audit_log_integrity)"
+    say "backup: $BACKUP (keep local; do not publish its manifest)"
+    say "next: --check --show-prefix, a human review, then --apply to bind the prefix for good"
     ;;
 
   downgrade)

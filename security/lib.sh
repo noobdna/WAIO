@@ -523,6 +523,16 @@ print(json.dumps({
 #                            audit_log_prefix_bound event not followed by
 #                            a chained audit_log_prefix_unbound_downgrade):
 #                            the binding was stripped without the tool
+#   prefix_changed          -- v1 checkpoint, and the legacy prefix differs
+#                            from the baseline recorded the first time
+#                            this log verified (last valid
+#                            audit_log_prefix_baseline record in
+#                            AUDIT_LOG_INTEGRITY_ALERTS): a prefix line
+#                            was edited, removed or prepended -- also
+#                            to a log whose prefix was empty. Alerts.
+#                            Trust-on-first-use, and the baseline lives
+#                            outside the chain; a v2 checkpoint is the
+#                            real fix
 #   checkpoint_invalid      -- the checkpoint exists but is neither v1 nor
 #                            v2 (including empty / partially written)
 # Legacy prefix (PR #250): leading JSON-object lines with no prev_hash
@@ -562,7 +572,7 @@ verify_audit_log_integrity() {
   # v1 nor v2 -- including an empty one -- is checkpoint_invalid, no longer
   # ok:no_checkpoint: a damaged checkpoint must not read as "never had one".
   local result="broken:unknown"
-  result="$(python3 "$SECURITY_LIB_DIR/audit_log_chain.py" verify "$SECURITY_AUDIT_LOG" "$AUDIT_LOG_CHECKPOINT" 2>/dev/null)" \
+  result="$(python3 "$SECURITY_LIB_DIR/audit_log_chain.py" verify "$SECURITY_AUDIT_LOG" "$AUDIT_LOG_CHECKPOINT" "$AUDIT_LOG_INTEGRITY_ALERTS" 2>/dev/null)" \
     || result="broken:unknown"
   [ -n "$result" ] || result="broken:unknown"
 
@@ -589,6 +599,18 @@ verify_audit_log_integrity() {
 _handle_audit_log_integrity_alert() {
   local result="check_failed"
   result="$(verify_audit_log_integrity)" || result="check_failed"
+  # v1 only: record the legacy prefix baseline the first time the log
+  # verifies (an empty prefix included), from the same bytes the recorder
+  # verifies itself. Afterwards any change to the prefix -- edit, delete,
+  # or a forged line prepended to a log that had none -- is
+  # prefix_changed and alerts below on every run, not just a one-time
+  # notice. See audit_log_chain.py "Prefix baseline".
+  case "$result" in
+    ok|ok:prefix_unbound)
+      python3 "$SECURITY_LIB_DIR/audit_log_chain.py" baseline-init \
+        "$AUDIT_LOG_INTEGRITY_ALERTS" "$SECURITY_AUDIT_LOG" "$AUDIT_LOG_CHECKPOINT" >/dev/null 2>&1 || true
+      ;;
+  esac
   case "$result" in
     ok|ok:no_checkpoint) return 0 ;;
     ok:prefix_unbound)

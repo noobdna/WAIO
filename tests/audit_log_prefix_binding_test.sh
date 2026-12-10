@@ -15,6 +15,7 @@ set -uo pipefail
 #   R  --restore-checkpoint (recovery from a backup)
 #   F  alert handling (_handle_audit_log_integrity_alert)
 #   G  dashboard visibility (collect_status.sh JSON + index.html render)
+#   L  v1 prefix baseline: prefix_changed, alerting, limits, --rebaseline
 #
 # Fixture-only: every path is redirected into a mktemp directory via the
 # WAIO_* overrides. Never touches logs/security-audit.jsonl, security/state/
@@ -680,6 +681,166 @@ else
   echo "  SKIP: G5 node not found on PATH"
 fi
 
+echo
+echo "=== L: v1 prefix baseline (prefix_changed) ==="
+
+base() { python3 "$CHAIN" baseline "$WAIO_AUDIT_INTEGRITY_ALERTS"; }
+nbase() { grep -c '"event_type": "audit_log_prefix_baseline"' "$WAIO_AUDIT_INTEGRITY_ALERTS" 2>/dev/null || true; }
+prepend_forged() {
+  { echo '{"timestamp": "2026-01-01T00:00:00Z", "event_type": "shutdown_released", "decision": "allowed", "reason": "forged"}'
+    cat "$WAIO_AUDIT_LOG"; } > "$WAIO_AUDIT_LOG.new" && cat "$WAIO_AUDIT_LOG.new" > "$WAIO_AUDIT_LOG" && rm -f "$WAIO_AUDIT_LOG.new"
+}
+cur_prefix() { python3 "$CHAIN" prefix "$WAIO_AUDIT_LOG" | cut -d' ' -f1-2; }
+
+echo "[L1] a clean v1 log (empty prefix): the first verified run records an empty baseline, once, silently"
+fixture_reset l1
+write_pre_v2_chain 3
+assert_eq "L1 no baseline before any handler run" "none" "$(base)"
+L1_ERR="$(alert)"; alert >/dev/null
+assert_eq "L1 handler silent" "" "$L1_ERR"
+assert_eq "L1 empty baseline recorded" "0 $EMPTY_SHA" "$(base)"
+assert_eq "L1 recorded exactly once" "1" "$(nbase)"
+assert_eq "L1 still ok" "ok" "$(verify)"
+
+echo "[L2] a forged line prepended to that clean v1 log: prefix_changed, alerts on EVERY run (master: broken:1; before: a one-time notice)"
+prepend_forged
+assert_eq "L2 verify" "prefix_changed" "$(verify)"
+L2_ERR="$(alert)"; alert >/dev/null
+assert_contains "L2 warning names the result" "$L2_ERR" "prefix_changed"
+assert_eq "L2 two violation records (not deduplicated)" "2" "$(grep -c '"result": "prefix_changed"' "$WAIO_AUDIT_INTEGRITY_ALERTS")"
+assert_eq "L2 no one-time notice instead" "0" "$(grep -c '"event_type": "audit_log_prefix_unbound"' "$WAIO_AUDIT_INTEGRITY_ALERTS")"
+assert_contains "L2 violation chained into the main log" "$(grep audit_log_integrity_violation "$WAIO_AUDIT_LOG" | head -1)" "prefix_changed"
+assert_eq "L2 the baseline was NOT moved to the forged prefix" "0 $EMPTY_SHA" "$(base)"
+assert_eq "L2 still prefix_changed after the chained violation events" "prefix_changed" "$(verify)"
+
+echo "[L3] a v1 log with a legacy prefix: edit / delete / insert / remove-all after the baseline is prefix_changed"
+l3_case() {
+  fixture_reset "l3-$1"
+  write_legacy 3
+  write_n 2
+  alert >/dev/null
+  edit_lines "$2"
+  assert_eq "L3 $1" "prefix_changed" "$(verify)"
+}
+l3_case edit "lines[1] = lines[1].replace('entry 1', 'X')"
+l3_case delete "del lines[1]"
+l3_case insert "lines.insert(1, lines[0].replace('legacy-0', 'legacy-forged'))"
+l3_case remove-all "del lines[0:3]"
+l3_case reorder "lines[0], lines[1] = lines[1], lines[0]"
+fixture_reset l3-untouched
+write_legacy 3
+write_n 2
+alert >/dev/null
+assert_eq "L3 untouched legacy prefix stays degraded, not an alert" "ok:prefix_unbound" "$(verify)"
+assert_eq "L3 baseline = the 3-line prefix" "$(cur_prefix)" "$(base)"
+write_n 1
+assert_eq "L3 normal appends do not change the prefix" "ok:prefix_unbound" "$(verify)"
+
+echo "[L4] limits (documented): trust on first use, and the baseline lives outside the chain"
+fixture_reset l4
+write_legacy 2
+write_n 2
+edit_lines "lines[0] = lines[0].replace('entry 0', 'X')"
+assert_eq "L4 a change BEFORE the first baseline is not detectable" "ok:prefix_unbound" "$(verify)"
+alert >/dev/null
+assert_eq "L4 ... and becomes the baseline" "$(cur_prefix)" "$(base)"
+edit_lines "lines[1] = lines[1].replace('entry 1', 'Y')"
+assert_eq "L4 a later change is caught" "prefix_changed" "$(verify)"
+rm -f "$WAIO_AUDIT_INTEGRITY_ALERTS"
+assert_eq "L4 deleting the alerts file drops the baseline" "ok:prefix_unbound" "$(verify)"
+L4_ERR="$(alert)"
+assert_contains "L4 ... but the one-time notice shows again" "$L4_ERR" "ok:prefix_unbound"
+
+echo "[L5] no baseline is recorded from a log that does not verify, nor for v2 / no checkpoint"
+fixture_reset l5
+write_pre_v2_chain 3
+edit_lines "lines[1] = lines[1].replace('entry 1', 'X')"
+alert >/dev/null
+assert_eq "L5 broken log: no baseline" "none" "$(base)"
+assert_contains "L5 baseline-init refuses it" "$(python3 "$CHAIN" baseline-init "$WAIO_AUDIT_INTEGRITY_ALERTS" "$WAIO_AUDIT_LOG" "$WAIO_AUDIT_LOG_CHECKPOINT")" "skip:broken:"
+bound_fixture l5b 2 2
+alert >/dev/null
+assert_eq "L5 v2: no baseline" "none" "$(base)"
+assert_eq "L5 baseline-init skips v2" "skip:v2" "$(python3 "$CHAIN" baseline-init "$WAIO_AUDIT_INTEGRITY_ALERTS" "$WAIO_AUDIT_LOG" "$WAIO_AUDIT_LOG_CHECKPOINT")"
+
+echo "[L6] baseline records: the last WELL-FORMED one wins; garbage cannot erase or replace it"
+fixture_reset l6
+write_pre_v2_chain 2
+alert >/dev/null
+{ echo 'not json'
+  echo '[1]'
+  echo '{"event_type": "audit_log_prefix_baseline", "prefix_lines": true, "prefix_sha256": "'"$EMPTY_SHA"'"}'
+  echo '{"event_type": "audit_log_prefix_baseline", "prefix_lines": -1, "prefix_sha256": "'"$EMPTY_SHA"'"}'
+  echo '{"event_type": "audit_log_prefix_baseline", "prefix_lines": 5, "prefix_sha256": "XYZ"}'
+  echo '{"event_type": "audit_log_prefix_baseline", "prefix_lines": "5", "prefix_sha256": "'"$EMPTY_SHA"'"}'
+} >> "$WAIO_AUDIT_INTEGRITY_ALERTS"
+assert_eq "L6 malformed records ignored; the valid one stands" "0 $EMPTY_SHA" "$(base)"
+assert_eq "L6 log still ok" "ok" "$(verify)"
+python3 "$CHAIN" baseline-append "$WAIO_AUDIT_INTEGRITY_ALERTS" 1 "$EMPTY_SHA" "test" >/dev/null
+assert_eq "L6 a later well-formed record wins" "1 $EMPTY_SHA" "$(base)"
+assert_eq "L6 ... and the unchanged empty prefix now differs from it" "prefix_changed" "$(verify)"
+RC=0; python3 "$CHAIN" baseline-append "$WAIO_AUDIT_INTEGRITY_ALERTS" 1 "nothex" "test" >/dev/null 2>&1 || RC=$?
+assert_eq "L6 baseline-append refuses a malformed sha" "1" "$RC"
+
+echo "[L7] a v2 checkpoint ignores the baseline entirely"
+bound_fixture l7 2 2
+python3 "$CHAIN" baseline-append "$WAIO_AUDIT_INTEGRITY_ALERTS" 9 "$EMPTY_SHA" "test" >/dev/null
+assert_eq "L7 v2 still ok" "ok" "$(verify)"
+
+echo "[L8] migrate --check / --apply on prefix_changed: NOT eligible, nothing changed"
+fixture_reset l8
+write_legacy 2
+write_n 2
+alert >/dev/null
+edit_lines "lines[0] = lines[0].replace('entry 0', 'X')"
+CP_BEFORE="$(sum_of "$WAIO_AUDIT_LOG_CHECKPOINT")"
+RC=0; L8_OUT="$("$MIGRATE" --check 2>&1)" || RC=$?
+assert_eq "L8 --check exits 1" "1" "$RC"
+assert_contains "L8 --check says why" "$L8_OUT" "NOT ELIGIBLE: the legacy prefix differs from its recorded baseline"
+assert_contains "L8 --check shows the recorded baseline" "$L8_OUT" "recorded baseline : 2 "
+assert_contains "L8 --check points to --rebaseline" "$L8_OUT" "--rebaseline --confirm"
+read -r L8_L L8_S <<< "$(cur_prefix)"
+RC=0; "$MIGRATE" --apply --confirm t --expect-prefix-lines "$L8_L" --expect-prefix-sha256 "$L8_S" >/dev/null 2>&1 || RC=$?
+assert_eq "L8 --apply refused" "1" "$RC"
+assert_eq "L8 checkpoint unchanged" "$CP_BEFORE" "$(sum_of "$WAIO_AUDIT_LOG_CHECKPOINT")"
+assert_eq "L8 still v1" "v1" "$(fmt)"
+
+echo "[L9] --rebaseline: refusals, then an explained change accepted by a human, then migration"
+RC=0; "$MIGRATE" --rebaseline --expect-prefix-lines "$L8_L" --expect-prefix-sha256 "$L8_S" >/dev/null 2>&1 || RC=$?
+assert_eq "L9 refused without --confirm" "1" "$RC"
+RC=0; "$MIGRATE" --rebaseline --confirm t >/dev/null 2>&1 || RC=$?
+assert_eq "L9 refused without the reviewed prefix values" "1" "$RC"
+RC=0; "$MIGRATE" --rebaseline --confirm t --expect-prefix-lines "$L8_L" --expect-prefix-sha256 "$EMPTY_SHA" >/dev/null 2>&1 || RC=$?
+assert_eq "L9 refused when the prefix is not the reviewed one" "1" "$RC"
+assert_eq "L9 refusals left the baseline alone" "1" "$(nbase)"
+RC=0; L9_OUT="$("$MIGRATE" --rebaseline --confirm "explained in test" --expect-prefix-lines "$L8_L" --expect-prefix-sha256 "$L8_S" 2>&1)" || RC=$?
+assert_eq "L9 accepted" "0" "$RC"
+assert_eq "L9 new baseline = the current prefix" "$L8_L $L8_S" "$(base)"
+assert_eq "L9 back to degraded, not an alert" "ok:prefix_unbound" "$(verify)"
+assert_contains "L9 rebaseline chained into the main log" "$(grep audit_log_prefix_rebaselined "$WAIO_AUDIT_LOG")" "explained in test"
+assert_contains "L9 a backup was taken" "$L9_OUT" "rebaseline"
+assert_eq "L9 backup directory exists" "1" "$(find "$WAIO_AUDIT_MIGRATION_BACKUP_ROOT" -maxdepth 1 -name '*-rebaseline-*' | wc -l | tr -d ' ')"
+RC=0; "$MIGRATE" --rebaseline --confirm t --expect-prefix-lines "$L8_L" --expect-prefix-sha256 "$L8_S" >/dev/null 2>&1 || RC=$?
+assert_eq "L9 refused when there is nothing to rebaseline" "1" "$RC"
+apply_reviewed l8 >/dev/null 2>&1
+assert_eq "L9 then --apply binds it: v2" "v2" "$(fmt)"
+assert_eq "L9 ... verified" "ok" "$(verify)"
+fixture_reset l9b
+write_pre_v2_chain 2
+RC=0; "$MIGRATE" --rebaseline --confirm t --expect-prefix-lines 0 --expect-prefix-sha256 "$EMPTY_SHA" >/dev/null 2>&1 || RC=$?
+assert_eq "L9 refused on a log that is not prefix_changed" "1" "$RC"
+bound_fixture l9c 1 1
+RC=0; "$MIGRATE" --rebaseline --confirm t --expect-prefix-lines 0 --expect-prefix-sha256 "$EMPTY_SHA" >/dev/null 2>&1 || RC=$?
+assert_eq "L9 refused on a v2 checkpoint" "1" "$RC"
+
+echo "[L10] dashboard: prefix_changed is an ALERT, never degraded"
+fixture_reset l10
+write_pre_v2_chain 2
+alert >/dev/null
+prepend_forged
+collect
+assert_eq "L10 result" "prefix_changed" "$(ai_get result)"
+assert_eq "L10 status" "alert" "$(ai_get status)"
 echo
 echo "=== Summary: $PASS passed, $FAIL failed ==="
 if [ "$FAIL" -gt 0 ]; then
