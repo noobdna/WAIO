@@ -13134,7 +13134,13 @@ deployed:
    NOT ELIGIBLE unless the checkpoint is v1 and the result is `ok` or
    `ok:prefix_unbound`. **If not eligible, stop**; use Phase 80/83
    reconciliation instead.
-2. A human reviews every prefix line printed.
+2. A human reviews every prefix line printed. Lines are shown escaped,
+   never raw: only printable ASCII appears as-is, and anything else
+   (`\r`, which JSON allows between tokens, bidi overrides, zero-width
+   characters) is printed as `\r` / `\xNN` / `\uNNNN` with the line
+   marked `!`, so a tampered line cannot display as something else on
+   the reviewer's terminal. `audit_log()` never writes such characters
+   raw; any `!` line is suspect and must be explained before `--apply`.
 3. `--apply --confirm "<reason>" --expect-prefix-lines N
    --expect-prefix-sha256 H`, with N/H from step 1. Under the lock it
    re-checks v1 + verifiable, refuses if the prefix differs from the

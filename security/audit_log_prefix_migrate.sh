@@ -146,12 +146,47 @@ case "$MODE" in
       say "chain starts at   : line $P_START"
       if [ "$SHOW_PREFIX" = "true" ]; then
         say "--- prefix lines (review every one) ---"
+        # Shown ESCAPED, never raw: JSON allows \r between tokens, and raw
+        # \r, bidi overrides (U+202E ...) or zero-width characters would
+        # let a tampered line display as something else on the reviewer's
+        # terminal. Only printable ASCII is shown as-is; everything else
+        # becomes \r, \t, \xNN or \uNNNN, and such lines are marked "!".
         python3 - "$SECURITY_AUDIT_LOG" "$P_LINES" <<'PY'
 import sys
+
+def esc(text):
+    out = []
+    for ch in text:
+        o = ord(ch)
+        if 0x20 <= o <= 0x7E:
+            out.append(ch)
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif o <= 0xFF:
+            out.append("\\x%02x" % o)
+        elif o <= 0xFFFF:
+            out.append("\\u%04x" % o)
+        else:
+            out.append("\\U%08x" % o)
+    return "".join(out)
+
 data = open(sys.argv[1], "rb").read()
 n = int(sys.argv[2])
-for i, line in enumerate(data.split(b"\n")[:n], start=1):
-    print("%6d  %s" % (i, line.decode("utf-8", "backslashreplace")))
+flagged = 0
+for i, raw in enumerate(data.split(b"\n")[:n], start=1):
+    text = raw.decode("utf-8", "surrogateescape")
+    shown = esc(text)
+    mark = " "
+    if shown != text:
+        mark = "!"
+        flagged += 1
+    print("%6d %s %s" % (i, mark, shown))
+if flagged:
+    print("[MIGRATE] WARNING: %d prefix line(s) marked '!' contain control or non-ASCII "
+          "characters, shown escaped. audit_log() never writes those raw; treat them as "
+          "suspect and do not --apply until they are explained." % flagged)
 PY
         say "--- end of prefix ---"
       fi

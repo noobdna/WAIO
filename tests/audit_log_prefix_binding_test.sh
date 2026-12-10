@@ -401,6 +401,29 @@ assert_eq "D4 v1 checkpoint restored exactly" "$CP_BEFORE" "$(cpc)"
 assert_eq "D4 verify back to degraded" "ok:prefix_unbound" "$(verify)"
 assert_eq "D4 no bound event recorded" "0" "$(grep -c audit_log_prefix_bound "$WAIO_AUDIT_LOG")"
 
+echo "[D5] --show-prefix shows every line ESCAPED: a \\r, bidi or zero-width trick cannot make a tampered line display as something else"
+fixture_reset d5
+python3 -c "
+import sys
+with open(sys.argv[1], 'wb') as f:
+    f.write(b'{\"event_type\": \"legacy_clean\", \"reason\": \"plain\"}\n')
+    f.write(b'{\"event_type\": \"shutdown_triggered\", \"reason\": \"REAL\",\r\"note\": \"routine_heartbeat_ok\"}\n')
+    f.write('{\"event_type\": \"legacy\", \"reason\": \"abc\u202edef\"}\n'.encode('utf-8'))
+    f.write('{\"event_type\": \"legacy\", \"reason\": \"zero\u200bwidth\"}\n'.encode('utf-8'))
+" "$WAIO_AUDIT_LOG"
+write_n 1
+RC=0; D5_OUT="$("$MIGRATE" --check --show-prefix 2>&1)" || RC=$?
+assert_eq "D5 the spoof line is valid JSON, so the prefix is still eligible (the display is what must not lie)" "0" "$RC"
+assert_eq "D5 no raw carriage return reaches the terminal" "0" "$(printf '%s' "$D5_OUT" | tr -cd '\r' | wc -c | tr -d ' ')"
+assert_eq "D5 output is pure ASCII (no raw bidi / zero-width characters)" "yes" \
+  "$(printf '%s' "$D5_OUT" | python3 -c 'import sys; d=sys.stdin.buffer.read(); print("yes" if all(b < 0x80 for b in d) else "no")')"
+assert_contains "D5 the hidden part is visible, with the \\r shown escaped" "$D5_OUT" '"reason": "REAL",\r"note"'
+assert_contains "D5 that line is marked" "$D5_OUT" '     2 ! {"event_type": "shutdown_triggered"'
+assert_contains "D5 bidi override shown as \\u202e and marked" "$D5_OUT" '     3 ! {"event_type": "legacy", "reason": "abc\u202edef"}'
+assert_contains "D5 zero-width space shown as \\u200b and marked" "$D5_OUT" '     4 ! {"event_type": "legacy", "reason": "zero\u200bwidth"}'
+assert_contains "D5 a clean line is shown exactly and unmarked" "$D5_OUT" '     1   {"event_type": "legacy_clean", "reason": "plain"}'
+assert_contains "D5 the reviewer is warned how many lines are suspect" "$D5_OUT" "WARNING: 3 prefix line(s) marked '!'"
+
 echo
 echo "=== E: --downgrade ==="
 
