@@ -386,7 +386,26 @@ audit_log() {
       "$actor_user" "$actor_uid" "$actor_tty" "$actor_ssh_connection"
     return 75   # EX_TEMPFAIL: diverted, NOT chained -- permissive callers must not proceed
   fi
-  local lock_held="true"
+  local rc_append=0
+  _audit_log_append_locked "$ts" "$event_type" "$run_id" "$stage" "$worker" "$destination" "$decision" "$reason" \
+    "$actor_user" "$actor_uid" "$actor_tty" "$actor_ssh_connection" || rc_append=$?
+  _audit_log_lock_release
+  # 74 (EX_IOERR): the lock was held but the event could not be appended
+  # (unwritable log, full disk, JSON build failure). Not chained, so
+  # permissive gates must not pass (restrictive callers use || true).
+  return "$rc_append"
+}
+
+# _audit_log_append_locked TS EVENT_TYPE RUN_ID STAGE WORKER DESTINATION
+#   DECISION REASON ACTOR_USER ACTOR_UID ACTOR_TTY ACTOR_SSH_CONNECTION
+# The body of audit_log(): append one chained line and move the
+# checkpoint. THE CALLER MUST ALREADY HOLD the audit lock -- audit_log()
+# above, or security/audit_log_prefix_migrate.sh, which has to record its
+# binding events in the same locked section as the checkpoint change it
+# makes. Returns 0, or 74 when nothing was appended.
+_audit_log_append_locked() {
+  local ts="$1" event_type="$2" run_id="$3" stage="$4" worker="$5" destination="$6" decision="$7" reason="$8"
+  local actor_user="$9" actor_uid="${10}" actor_tty="${11}" actor_ssh_connection="${12}"
 
   # Checkpoint formats (security/audit_log_chain.py): v1 "count:hash"
   # (legacy prefix NOT bound) or v2 "count:hash:prefix_lines:prefix_sha256".
@@ -395,9 +414,12 @@ audit_log() {
   # v2 -- that is security/audit_log_prefix_migrate.sh's job, run by a
   # human. The one exception is a brand-new chain (no checkpoint, empty or
   # absent log): its prefix is provably empty, so it starts as v2 with
-  # prefix_lines=0 and the SHA-256 of zero bytes. An unparseable
-  # checkpoint restarts from genesis exactly as before (verify reports it).
-  local checkpoint_content="" checkpoint_count=0 prev_hash="genesis" prefix_suffix=""
+  # prefix_lines=0 and the SHA-256 of zero bytes, and its genesis line
+  # carries "checkpoint_format": "v2" -- chained evidence that this chain
+  # was bound from the start, so stripping the checkpoint back to v1 later
+  # is detected (prefix_downgraded). An unparseable checkpoint restarts
+  # from genesis exactly as before (verify reports it).
+  local checkpoint_content="" checkpoint_count=0 prev_hash="genesis" prefix_suffix="" genesis_marker=""
   if [ -f "$AUDIT_LOG_CHECKPOINT" ]; then
     checkpoint_content="$(cat "$AUDIT_LOG_CHECKPOINT" 2>/dev/null)" || checkpoint_content=""
   fi
@@ -415,6 +437,7 @@ audit_log() {
   esac
   if [ ! -f "$AUDIT_LOG_CHECKPOINT" ] && [ ! -s "$SECURITY_AUDIT_LOG" ]; then
     prefix_suffix=":0:$(printf '' | _sha256)"
+    genesis_marker="v2"
   fi
 
   local line
@@ -433,10 +456,11 @@ print(json.dumps({
     'actor_uid': sys.argv[10],
     'actor_tty': sys.argv[11],
     'actor_ssh_connection': sys.argv[12] or None,
+    **({'checkpoint_format': sys.argv[14]} if sys.argv[14] else {}),
     'prev_hash': sys.argv[13],
 }))
 " "$ts" "$event_type" "$run_id" "$stage" "$worker" "$destination" "$decision" "$reason" \
-    "$actor_user" "$actor_uid" "$actor_tty" "$actor_ssh_connection" "$prev_hash")" || line=""
+    "$actor_user" "$actor_uid" "$actor_tty" "$actor_ssh_connection" "$prev_hash" "$genesis_marker")" || line=""
 
   local write_ok="false"
   if [ -n "$line" ] && printf '%s\n' "$line" >> "$SECURITY_AUDIT_LOG" 2>/dev/null; then
@@ -457,10 +481,6 @@ print(json.dumps({
       "$ts" "$event_type" "$destination" >> "$AUDIT_LOG_INTEGRITY_ALERTS" 2>/dev/null || true
   fi
 
-  [ "$lock_held" = "true" ] && _audit_log_lock_release
-  # 74 (EX_IOERR): the lock was held but the event could not be appended
-  # (unwritable log, full disk, JSON build failure). Not chained, so
-  # permissive gates must not pass (restrictive callers use || true).
   [ "$write_ok" = "true" ] || return 74
   return 0
 }
@@ -497,6 +517,12 @@ print(json.dumps({
 #                            count or SHA-256 no longer matches it (a
 #                            prefix line was edited, added, removed or
 #                            reordered, or lines were prepended)
+#   prefix_downgraded       -- v1 checkpoint, but the chain itself records
+#                            that the prefix was bound (genesis line
+#                            "checkpoint_format": "v2", or a chained
+#                            audit_log_prefix_bound event not followed by
+#                            a chained audit_log_prefix_unbound_downgrade):
+#                            the binding was stripped without the tool
 #   checkpoint_invalid      -- the checkpoint exists but is neither v1 nor
 #                            v2 (including empty / partially written)
 # Legacy prefix (PR #250): leading JSON-object lines with no prev_hash

@@ -87,6 +87,25 @@ write_n() {
   done
 }
 
+# write_pre_v2_chain N -- N chained lines exactly as audit_log() wrote them
+# BEFORE this change (no checkpoint_format marker on the genesis line), plus
+# a v1 checkpoint: an existing deployment that has never been bound.
+write_pre_v2_chain() {
+  python3 -c "
+import hashlib, json, sys
+log, cp, n = sys.argv[1], sys.argv[2], int(sys.argv[3])
+prev = 'genesis'
+with open(log, 'a') as f:
+    for i in range(n):
+        line = json.dumps({'timestamp': '2026-09-01T00:00:00Z', 'event_type': 'test_event', 'run_id': 'old-%d' % i,
+                           'stage': '1', 'worker': 'W', 'destination': 'd', 'decision': 'allowed',
+                           'reason': 'pre-v2 entry %d' % i, 'prev_hash': prev})
+        f.write(line + '\n')
+        prev = hashlib.sha256(line.encode()).hexdigest()
+open(cp, 'w').write('%d:%s' % (n, prev))
+" "$WAIO_AUDIT_LOG" "$WAIO_AUDIT_LOG_CHECKPOINT" "$1"
+}
+
 verify() { bash -c 'source security/lib.sh; verify_audit_log_integrity'; }
 fmt() { python3 "$CHAIN" format "$WAIO_AUDIT_LOG_CHECKPOINT"; }
 cpc() { cat "$WAIO_AUDIT_LOG_CHECKPOINT" 2>/dev/null; }
@@ -141,8 +160,7 @@ assert_eq "A2 verify is degraded, not ok" "ok:prefix_unbound" "$(verify)"
 
 echo "[A3] v1 with an EMPTY prefix (pre-existing deployment, chain from line 1) verifies as plain ok, stays v1 across writes"
 fixture_reset a3
-write_n 2
-python3 "$CHAIN" write "$WAIO_AUDIT_LOG_CHECKPOINT" "$(field 1):$(field 2)"
+write_pre_v2_chain 2
 assert_eq "A3 format v1" "v1" "$(fmt)"
 assert_eq "A3 verify" "ok" "$(verify)"
 write_n 2
@@ -152,8 +170,7 @@ assert_eq "A3 verify after writes" "ok" "$(verify)"
 
 echo "[A4] empty prefix (v2 0:e3b0...) vs uninitialised (v1) are distinguishable: the same prepend is caught only under v2"
 fixture_reset a4v1
-write_n 2
-python3 "$CHAIN" write "$WAIO_AUDIT_LOG_CHECKPOINT" "$(field 1):$(field 2)"
+write_pre_v2_chain 2
 edit_lines "lines = ['{\"event_type\": \"forged\"}'] + lines"
 assert_eq "A4 v1 + prepended line: visible as degraded" "ok:prefix_unbound" "$(verify)"
 fixture_reset a4v2
@@ -415,7 +432,12 @@ bound_fixture e3 2 2
 CP_BEFORE="$(cpc)"
 RC=0; WAIO_AUDIT_MIGRATE_FAULT=post_verify "$MIGRATE" --downgrade --confirm x >/dev/null 2>&1 || RC=$?
 assert_eq "E3 exit 1" "1" "$RC"
-assert_eq "E3 v2 checkpoint restored" "$CP_BEFORE" "$(cpc)"
+assert_eq "E3 checkpoint is v2 again" "v2" "$(fmt)"
+assert_eq "E3 prefix binding fields unchanged" "$(printf '%s' "$CP_BEFORE" | cut -d: -f3-)" "$(field 3):$(field 4)"
+assert_eq "E3 verify ok" "ok" "$(verify)"
+assert_contains "E3 binding re-asserted after the aborted downgrade" "$(tail -1 "$WAIO_AUDIT_LOG")" '"event_type": "audit_log_prefix_bound"'
+python3 "$CHAIN" write "$WAIO_AUDIT_LOG_CHECKPOINT" "$(field 1):$(field 2)"
+assert_eq "E3 so a later strip to v1 is still caught (the aborted downgrade event does not excuse it)" "prefix_downgraded" "$(verify)"
 fixture_reset e3b
 write_legacy 1
 write_n 1
@@ -461,6 +483,77 @@ chmod u+w "$BK/checkpoint"; printf '9:%s' "$EMPTY_SHA" > "$BK/checkpoint"
 RC=0; "$MIGRATE" --restore-checkpoint "$BK" --confirm r3 >/dev/null 2>&1 || RC=$?
 assert_eq "R3 tampered backup -> exit 1" "1" "$RC"
 assert_eq "R3 checkpoint unchanged" "$CP_BEFORE" "$(cpc)"
+
+echo
+echo "=== K: stripping a v2 checkpoint back to v1 (downgrade attack) is detected ==="
+
+strip_to_v1() { python3 "$CHAIN" write "$WAIO_AUDIT_LOG_CHECKPOINT" "$(field 1):$(field 2)"; }
+
+echo "[K1] a brand-new chain's genesis line carries checkpoint_format v2 (chained evidence it was bound from the start)"
+fixture_reset k1
+write_n 2
+assert_eq "K1 genesis marker" "v2" "$(python3 -c "import json; print(json.loads(open('$WAIO_AUDIT_LOG').readline()).get('checkpoint_format'))")"
+assert_eq "K1 later lines carry no marker" "None" "$(python3 -c "import json; print(json.loads(open('$WAIO_AUDIT_LOG').read().splitlines()[1]).get('checkpoint_format'))")"
+
+echo "[K2] fresh chain (empty prefix) stripped to v1 -> prefix_downgraded, even before anything is prepended"
+strip_to_v1
+assert_eq "K2 verify" "prefix_downgraded" "$(verify)"
+edit_lines "lines = ['{\"event_type\": \"forged\"}'] + lines"
+assert_eq "K2 + prepended line: still prefix_downgraded (not the quieter ok:prefix_unbound)" "prefix_downgraded" "$(verify)"
+
+echo "[K3] migrated chain (audit_log_prefix_bound chained) stripped to v1 -> prefix_downgraded; a forged legacy-prefix edit does not hide it"
+bound_fixture k3 2 2
+assert_contains "K3 bound event is chained" "$(grep audit_log_prefix_bound "$WAIO_AUDIT_LOG")" '"stage": "audit_log_prefix_migrate"'
+strip_to_v1
+assert_eq "K3 verify" "prefix_downgraded" "$(verify)"
+edit_lines "lines[0] = lines[0].replace('entry 0', 'TAMPERED')"
+assert_eq "K3 + legacy edit: still prefix_downgraded" "prefix_downgraded" "$(verify)"
+
+echo "[K4] a forged downgrade event in the UNCHAINED prefix does not count as evidence"
+bound_fixture k4 2 2
+strip_to_v1
+edit_lines "lines = ['{\"event_type\": \"audit_log_prefix_unbound_downgrade\", \"stage\": \"audit_log_prefix_migrate\"}'] + lines"
+assert_eq "K4 verify" "prefix_downgraded" "$(verify)"
+
+echo "[K5] a chained event with the downgrade event_type but another stage does not count either"
+bound_fixture k5 2 2
+bash -c 'source security/lib.sh; audit_log audit_log_prefix_unbound_downgrade r other_stage W d allowed "not from the migration tool"'
+strip_to_v1
+assert_eq "K5 verify" "prefix_downgraded" "$(verify)"
+
+echo "[K6] the legitimate --downgrade chains its event under the lock first, so the result is ok:prefix_unbound; re-binding then re-arms detection"
+bound_fixture k6 2 2
+"$MIGRATE" --downgrade --confirm "k6" >/dev/null 2>&1
+assert_eq "K6 v1" "v1" "$(fmt)"
+assert_eq "K6 verify" "ok:prefix_unbound" "$(verify)"
+assert_contains "K6 downgrade event is the last chained line" "$(tail -1 "$WAIO_AUDIT_LOG")" '"event_type": "audit_log_prefix_unbound_downgrade"'
+apply_reviewed "k6 rebind" >/dev/null 2>&1
+assert_eq "K6 re-bound verify" "ok" "$(verify)"
+strip_to_v1
+assert_eq "K6 strip after re-binding -> prefix_downgraded" "prefix_downgraded" "$(verify)"
+
+echo "[K7] prefix_downgraded is an alert: --apply refuses to re-bind over it, --check is NOT ELIGIBLE, the handler alerts every run, the dashboard says alert"
+bound_fixture k7 2 2
+strip_to_v1
+CP_BEFORE="$(cpc)"
+RC=0; ERR="$(apply_reviewed k7 2>&1 >/dev/null)" || RC=$?
+assert_eq "K7 apply refused" "1" "$RC"
+assert_contains "K7 apply reason" "$ERR" "integrity result is prefix_downgraded"
+assert_eq "K7 checkpoint unchanged" "$CP_BEFORE" "$(cpc)"
+RC=0; "$MIGRATE" --check >/dev/null 2>&1 || RC=$?
+assert_eq "K7 check not eligible" "1" "$RC"
+bash -c 'source security/lib.sh; _handle_audit_log_integrity_alert' >/dev/null 2>&1
+bash -c 'source security/lib.sh; _handle_audit_log_integrity_alert' >/dev/null 2>&1
+assert_eq "K7 two violation records" "2" "$(grep -c '"result": "prefix_downgraded"' "$WAIO_AUDIT_INTEGRITY_ALERTS")"
+./dashboard/collect_status.sh >/dev/null 2>&1
+assert_eq "K7 dashboard status" "alert" "$(python3 -c "import json; print(json.load(open('logs/waio-status-latest.json'))['audit_log_integrity']['status'])")"
+
+echo "[K8] a pre-existing (never bound) v1 chain is NOT flagged: ok, and ok:prefix_unbound once something is prepended"
+fixture_reset k8
+write_pre_v2_chain 3
+assert_eq "K8 verify" "ok" "$(verify)"
+edit_lines "lines = ['{\"event_type\": \"legacy\"}'] + lines"
+assert_eq "K8 + prepended line" "ok:prefix_unbound" "$(verify)"
 
 echo
 echo "=== F: alert handling ==="

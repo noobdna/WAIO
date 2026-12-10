@@ -30,6 +30,17 @@ including, the first byte of that line; with no chain start line it is
 the whole file. An empty prefix is prefix_lines=0 and the SHA-256 of
 zero bytes (EMPTY_SHA256) -- distinct from v1, which binds nothing.
 
+Binding evidence (chained, so it is as tamper-evident as the chain):
+the genesis line of a chain that started bound carries
+"checkpoint_format": "v2"; security/audit_log_prefix_migrate.sh appends
+an "audit_log_prefix_bound" event when it binds and an
+"audit_log_prefix_unbound_downgrade" event when it legitimately
+downgrades (both with stage "audit_log_prefix_migrate", written under
+the audit lock in the same step as the checkpoint change). A v1
+checkpoint whose latest chained evidence says "bound" is
+prefix_downgraded: someone stripped the binding without the tool.
+Lines in the unchained prefix never count as evidence.
+
 Subcommands (all print one line to stdout):
   verify LOG CHECKPOINT_FILE   -> verification token (see verify())
   format CHECKPOINT_FILE       -> none | v1 | v2 | invalid
@@ -46,6 +57,9 @@ import sys
 import tempfile
 
 EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
+MIGRATE_STAGE = "audit_log_prefix_migrate"
+BOUND_EVENT = "audit_log_prefix_bound"
+DOWNGRADE_EVENT = "audit_log_prefix_unbound_downgrade"
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 _DEC = re.compile(r"(0|[1-9][0-9]*)")
 
@@ -79,8 +93,9 @@ def read_checkpoint(path):
 
 def scan(data):
     """Walk the log bytes. -> dict(broken=lineno|None, count, last_hash,
-    prefix_end, prefix_lines, chain_start)."""
+    prefix_end, prefix_lines, chain_start, bound)."""
     prev = "genesis"
+    bound = False
     count = 0
     started = False
     prefix_end = None
@@ -113,6 +128,13 @@ def scan(data):
             chain_start = lineno
         if obj.get("prev_hash") != prev:
             return {"broken": lineno}
+        if count == 0 and obj.get("checkpoint_format") == "v2":
+            bound = True
+        if obj.get("stage") == MIGRATE_STAGE:
+            if obj.get("event_type") == BOUND_EVENT:
+                bound = True
+            elif obj.get("event_type") == DOWNGRADE_EVENT:
+                bound = False
         count += 1
         prev = hashlib.sha256(line).hexdigest()
     if prefix_end is None:
@@ -121,13 +143,13 @@ def scan(data):
             "prefix_end": prefix_end,
             "prefix_lines": data.count(b"\n", 0, prefix_end),
             "prefix_sha256": hashlib.sha256(data[:prefix_end]).hexdigest(),
-            "chain_start": chain_start}
+            "chain_start": chain_start, "bound": bound}
 
 
 def verify(log_path, checkpoint_content):
     """Token, in precedence order:
-    checkpoint_invalid > broken:N > prefix_mismatch > truncated >
-    checkpoint_mismatch > ok:prefix_unbound > ok."""
+    checkpoint_invalid > broken:N > prefix_mismatch > prefix_downgraded >
+    truncated > checkpoint_mismatch > ok:prefix_unbound > ok."""
     cp = parse_checkpoint(checkpoint_content)
     if cp["format"] == "invalid":
         return "checkpoint_invalid"
@@ -139,6 +161,8 @@ def verify(log_path, checkpoint_content):
     if cp["format"] == "v2" and (s["prefix_lines"] != cp["prefix_lines"]
                                  or s["prefix_sha256"] != cp["prefix_sha256"]):
         return "prefix_mismatch"
+    if cp["format"] == "v1" and s["bound"]:
+        return "prefix_downgraded"
     if s["count"] < cp["count"]:
         return "truncated"
     if s["count"] != cp["count"] or s["last_hash"] != cp["hash"]:

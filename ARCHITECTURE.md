@@ -13068,7 +13068,35 @@ normalisation (a whitespace-only edit is a mismatch).
 ### Results
 
 Precedence: `checkpoint_invalid` > `broken:N` > `prefix_mismatch` >
-`truncated` > `checkpoint_mismatch` > `ok:prefix_unbound` > `ok`.
+`prefix_downgraded` > `truncated` > `checkpoint_mismatch` >
+`ok:prefix_unbound` > `ok`.
+
+### Downgrade detection (`prefix_downgraded`)
+
+Stripping a v2 checkpoint's last two fields would otherwise turn a bound
+log into a quiet `ok:prefix_unbound`. So the binding is also recorded in
+the chain itself, where it is as tamper-evident as every other chained
+line:
+
+- a brand-new chain's genesis line carries `"checkpoint_format": "v2"`;
+- `--apply` chains an `audit_log_prefix_bound` event, and `--downgrade`
+  chains an `audit_log_prefix_unbound_downgrade` event, both with stage
+  `audit_log_prefix_migrate` and both written under the audit lock in the
+  same step as the checkpoint change (`_audit_log_append_locked`);
+- an aborted downgrade re-asserts the binding with another
+  `audit_log_prefix_bound`, so its event cannot excuse a later strip.
+
+A v1 checkpoint whose latest chained evidence says "bound" is
+`prefix_downgraded` (alerts every run; `--check` NOT ELIGIBLE; `--apply`
+refuses to re-bind over it). Lines in the unchained prefix and events with
+another stage never count. Making a strip look legitimate requires
+rewriting the chain and the checkpoint consistently -- the same cost as
+forging the log, which is the documented limit of tamper-evidence here.
+Pre-existing chains (written before this change, no marker, never bound)
+are unaffected: `ok`, or `ok:prefix_unbound` with a prefix. Recovery from
+`prefix_downgraded` is an incident: investigate, compare the prefix with
+the log copy in the migration backups, and use Phase 80/83
+reconciliation; there is deliberately no tool path that re-binds over it.
 `unwritable` still replaces `ok` and `ok:prefix_unbound` when the log or
 its directory is not writable.
 
@@ -13114,7 +13142,8 @@ deployed:
    `backups/audit-prefix-migration/<UTC>-apply-<pid>/` with a SHA-256
    manifest (copies re-hashed, then made read-only), writes v2
    atomically, and requires plain `ok` afterwards, restoring the v1
-   checkpoint otherwise. Then it records `audit_log_prefix_bound`.
+   checkpoint otherwise. Then, still under the lock, it chains
+   `audit_log_prefix_bound` (the downgrade-detection evidence).
 4. `verify_audit_log_integrity` must print `ok`. Keep the backup
    directory and its manifest local; do not publish them.
 5. On trouble: `--downgrade --confirm` (v2 -> v1; refuses unless the log
@@ -13129,5 +13158,5 @@ test-only hook that can only make a run fail.
 
 Tests: `tests/audit_log_prefix_binding_test.sh` (A formats/compat,
 B tampering, C atomicity/concurrency, D migration, E downgrade,
-R restore, F alerting, G dashboard) and
+R restore, K downgrade detection, F alerting, G dashboard) and
 `tests/dashboard_audit_integrity_ui_check.mjs`.

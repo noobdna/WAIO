@@ -109,6 +109,20 @@ drop_lock() {
   if [ "$LOCK_HELD" = "true" ]; then _audit_log_lock_release; LOCK_HELD="false"; fi
 }
 
+# append_locked EVENT DECISION REASON -- one chained event written while
+# THIS process holds the audit lock (audit_log() would wait on our own
+# lock). Used for the binding evidence the verifier reads, so it lands in
+# the same locked section as the checkpoint change it describes.
+append_locked() {
+  local ts au uid tt
+  ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  au="$(id -un 2>/dev/null)" || au="unknown"
+  uid="$(id -u 2>/dev/null)" || uid="unknown"
+  tt="$(tty 2>/dev/null)" || tt="not a tty"
+  _audit_log_append_locked "$ts" "$1" "n/a" "audit_log_prefix_migrate" "n/a" "n/a" "$2" "$3" \
+    "$au" "$uid" "$tt" "${SSH_CONNECTION:-}"
+}
+
 # record EVENT DETAIL -- one chained event, after the lock is released.
 record() {
   audit_log "$1" "n/a" "audit_log_prefix_migrate" "n/a" "n/a" "$2" "$3" \
@@ -179,9 +193,14 @@ PY
         || echo "[MIGRATE] FAILED: post-migration check was $AFTER AND the restore failed -- run --restore-checkpoint $BACKUP" >&2
       exit 1
     fi
+    # Chained evidence of the binding (see audit_log_chain.py): without it a
+    # later strip back to v1 would look like a log that was never bound.
+    if ! append_locked "audit_log_prefix_bound" "bound" \
+        "legacy prefix bound to the checkpoint ($P_LINES lines); reason: $CONFIRM; backup: $(basename "$BACKUP")"; then
+      say "WARNING: bound, but the audit_log_prefix_bound event could not be chained -- a later strip of the binding would NOT be detected as prefix_downgraded; investigate why the log is not writable"
+    fi
     drop_lock
-    record "audit_log_prefix_bound" "bound" "legacy prefix bound to the checkpoint ($P_LINES lines); reason: $CONFIRM; backup: $(basename "$BACKUP")"
-    say "DONE: checkpoint is now v2 and verifies as ok"
+    say "DONE: checkpoint is now v2 and verifies as $(verify_audit_log_integrity)"
     say "backup: $BACKUP (keep local; do not publish its manifest)"
     ;;
 
@@ -195,19 +214,35 @@ PY
     [ "$RESULT" = "ok" ] || refuse "integrity result is $RESULT -- investigate before downgrading (or use --restore-checkpoint)"
     OLD="$(cp_content)"
     BACKUP="$(make_backup downgrade)" || refuse "backup failed -- nothing changed"
-    IFS=: read -r F1 F2 _ <<< "$OLD"
-    cp_write "$F1:$F2" || refuse "checkpoint write failed -- the old checkpoint is untouched (backup: $BACKUP)"
+    # The downgrade event is chained FIRST (the checkpoint is still v2, so
+    # this write carries the binding), then the checkpoint for that new
+    # state is rewritten as v1. Without the event the verifier reports a v1
+    # checkpoint on a bound chain as prefix_downgraded.
+    append_locked "audit_log_prefix_unbound_downgrade" "downgraded" \
+      "checkpoint returned to v1 (prefix unbound); reason: $CONFIRM; backup: $(basename "$BACKUP")" \
+      || refuse "could not chain the downgrade event -- checkpoint left as v2 (backup: $BACKUP)"
+    EVENTED="$(cp_content)"
+    IFS=: read -r F1 F2 _ <<< "$EVENTED"
+    if ! cp_write "$F1:$F2"; then
+      append_locked "audit_log_prefix_bound" "bound" "downgrade aborted (checkpoint write failed); binding kept" || true
+      refuse "checkpoint write failed -- checkpoint left as v2, binding re-asserted (backup: $BACKUP)"
+    fi
     AFTER="$(post_verify)"
     case "$AFTER" in
       ok|ok:prefix_unbound) ;;
       *)
-        cp_write "$OLD" && echo "[MIGRATE] FAILED: post-downgrade check was $AFTER; v2 checkpoint restored (backup: $BACKUP)" >&2 \
-          || echo "[MIGRATE] FAILED: post-downgrade check was $AFTER AND the restore failed -- run --restore-checkpoint $BACKUP" >&2
+        # Put the v2 checkpoint back, then re-assert the binding so the
+        # downgrade event above cannot later excuse a strip to v1.
+        if cp_write "$EVENTED"; then
+          append_locked "audit_log_prefix_bound" "bound" "downgrade aborted (post-check was $AFTER); binding kept" || true
+          echo "[MIGRATE] FAILED: post-downgrade check was $AFTER; v2 checkpoint restored and binding re-asserted (backup: $BACKUP)" >&2
+        else
+          echo "[MIGRATE] FAILED: post-downgrade check was $AFTER AND the restore failed -- run --restore-checkpoint $BACKUP" >&2
+        fi
         exit 1
         ;;
     esac
     drop_lock
-    record "audit_log_prefix_unbound_downgrade" "downgraded" "checkpoint returned to v1 (prefix unbound); reason: $CONFIRM; backup: $(basename "$BACKUP")"
     say "DONE: checkpoint is v1 again ($AFTER)"
     say "backup: $BACKUP (keep local; do not publish its manifest)"
     ;;
