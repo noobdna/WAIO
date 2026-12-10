@@ -12956,3 +12956,59 @@ text only, no touching `logs/`, `security/state/`, or `backups/`). No
 handling policy on top of it, it does not alter the check itself. Whether
 to formally reconcile the real `broken:1` finding recorded in section 7
 is the user's own next decision, not made here.
+
+## Audit log legacy unchained prefix (2026-12-10, PR #250): tolerating pre-chaining entries, and exactly what that gives up
+
+Changes how `verify_audit_log_integrity()` (`security/lib.sh`) handles the
+Phase 108 `broken:1` finding class: lines written before hash chaining
+existed (no `prev_hash` field) at the *start* of the log no longer fail
+the check. This is an alternative to Phase 80/83's archive +
+restart-from-genesis reconciliation, not a replacement for Phase 108's
+policy: a non-`ok` result still means what Phase 108 section 1 says it
+means.
+
+### Rules the checker now enforces
+
+1. **Legacy prefix**: leading lines that are JSON objects without a
+   `prev_hash` key are skipped. They are not counted toward the
+   checkpoint's expected count.
+2. **Chain start**: the first line that has `prev_hash` starts the chain
+   and must carry `prev_hash == "genesis"`; anything else (another hash,
+   `null`) is `broken:N` at that line.
+3. **After the chain starts**: every line must chain to the previous one
+   exactly as before. A line without `prev_hash` here is `broken:N`; it
+   is not re-read as legacy.
+4. **Shape**: every non-blank line must be a JSON *object*. Invalid JSON,
+   or valid JSON of any other type (array, string, number, `null`,
+   boolean), is `broken:N` at that line, in the prefix and in the chain
+   alike.
+
+### Known limitation: the legacy prefix is NOT integrity-protected
+
+Nothing hashes the legacy lines, so any edit, insertion, deletion, or
+reordering *within the legacy prefix* goes undetected: the result stays
+`ok`. An attacker with write access can also prepend new
+"legacy-looking" object lines (no `prev_hash`) before the chain start,
+and they will be accepted. What the prefix is still bounded by:
+
+- it must sit entirely before the chain's `genesis` line (rule 3);
+- every line in it must still be a JSON object (rule 4);
+- deleting chained entries is still caught via the checkpoint (`truncated`
+  / `checkpoint_mismatch`), including deleting all of them so only the
+  legacy prefix remains.
+
+Consequences for handling, on top of Phase 108:
+
+- Legacy-prefix contents are **unverified evidence**. A report, incident
+  write-up, or dashboard panel that cites a legacy-prefix line must say
+  so; an `ok` result does not vouch for those lines.
+- Where the legacy lines themselves matter as evidence, Phase 80/83's
+  reconciliation (archive the full log with a recorded hash, restart from
+  true genesis) remains the stronger option, because it fixes the legacy
+  content at a known point in time.
+- `tests/audit_log_integrity_test.sh` I27 pins this limitation (an edited
+  legacy line verifies as `ok`). If legacy-prefix protection is ever
+  added, I27 is expected to fail and must be changed deliberately, with
+  this section updated in the same change.
+
+Tests: `tests/audit_log_integrity_test.sh` I25-I32.

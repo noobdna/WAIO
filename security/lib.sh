@@ -464,6 +464,12 @@ print(json.dumps({
 #                            tail was replaced, or lines were appended
 #                            outside of audit_log()'s own lock-protected
 #                            path)
+# Legacy prefix (PR #250): leading JSON-object lines with no prev_hash
+# key (written before chaining existed) are skipped and not counted; the
+# first line with prev_hash must be 'genesis'. After that, a line without
+# prev_hash is broken:N. Any line that is not a JSON object is broken:N.
+# The legacy prefix itself is NOT integrity-protected -- edits there are
+# undetectable. See ARCHITECTURE.md "Audit log legacy unchained prefix".
 # This is tamper-EVIDENCE, not tamper-PREVENTION or authentication: an
 # attacker with write access to both the log and the checkpoint can, in
 # principle, recompute a fully self-consistent fake chain from scratch.
