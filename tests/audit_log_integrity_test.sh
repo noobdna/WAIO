@@ -349,6 +349,98 @@ assert_contains "I24 diverted record is an audit_log_lock_timeout" "$(cat "$WAIO
 rm -rf "$WAIO_AUDIT_LOG_LOCK_DIR"
 
 echo
+echo "=== Legacy unchained prefix (2026-12-10): entries written before hash chaining existed carry no prev_hash ==="
+echo "(verify_audit_log_integrity skips leading entries without prev_hash; the chain starts at the first entry"
+echo " that has one, which must be 'genesis'. The legacy prefix itself is NOT integrity-protected -- I27 pins that.)"
+
+write_legacy_prefix() {
+  # write_legacy_prefix N -- N pre-chain audit entries (valid JSON, no
+  # prev_hash field), written directly to the fixture log with no
+  # checkpoint, exactly as a pre-chaining deployment would have left it.
+  python3 -c "
+import json, sys
+with open(sys.argv[1], 'a') as f:
+    for i in range(int(sys.argv[2])):
+        f.write(json.dumps({'timestamp': '2026-01-01T00:00:00Z', 'event_type': 'legacy_event',
+                            'run_id': 'legacy-%d' % i, 'decision': 'allowed',
+                            'reason': 'pre-chain entry %d' % i}) + '\n')
+" "$WAIO_AUDIT_LOG" "$1"
+}
+
+echo "[I25] a legacy prefix followed by a normal chain of audit_log() writes verifies as ok"
+fixture_reset "i25"
+write_legacy_prefix 3
+write_n_entries 4 "i25"
+assert_eq "I25 log has 3 legacy + 4 chained lines" "7" "$(wc -l < "$WAIO_AUDIT_LOG" | tr -d ' ')"
+assert_eq "I25 first chained line (line 4) has prev_hash 'genesis'" "genesis" \
+  "$(python3 -c "import json; print(json.loads(open('$WAIO_AUDIT_LOG').read().splitlines()[3])['prev_hash'])")"
+assert_eq "I25 result" "ok" "$(verify)"
+
+echo "[I26] tampering inside the CHAINED part after a legacy prefix is still detected, at the correct absolute line number"
+fixture_reset "i26"
+write_legacy_prefix 2
+write_n_entries 4 "i26"
+python3 -c "
+import json
+lines = open('$WAIO_AUDIT_LOG').read().splitlines()
+obj = json.loads(lines[3])  # line 4 = 2nd chained entry
+obj['reason'] = 'TAMPERED: chained entry edited after a legacy prefix'
+lines[3] = json.dumps(obj)
+open('$WAIO_AUDIT_LOG', 'w').write('\n'.join(lines) + '\n')
+"
+assert_eq "I26 result (broken at line 5, the one following the edited line 4)" "broken:5" "$(verify)"
+
+echo "[I27] KNOWN LIMITATION: editing a legacy (unchained) prefix line is NOT detected -- pinned so any change to this is deliberate"
+fixture_reset "i27"
+write_legacy_prefix 3
+write_n_entries 2 "i27"
+python3 -c "
+import json
+lines = open('$WAIO_AUDIT_LOG').read().splitlines()
+obj = json.loads(lines[1])
+obj['reason'] = 'TAMPERED: legacy line edited'
+lines[1] = json.dumps(obj)
+open('$WAIO_AUDIT_LOG', 'w').write('\n'.join(lines) + '\n')
+"
+assert_eq "I27 result (legacy prefix is outside the chain's protection)" "ok" "$(verify)"
+
+echo "[I28] the first entry carrying prev_hash must be 'genesis' -- a non-genesis chain start after the legacy prefix is broken"
+fixture_reset "i28"
+write_legacy_prefix 2
+write_n_entries 3 "i28"
+python3 -c "
+import json
+lines = open('$WAIO_AUDIT_LOG').read().splitlines()
+obj = json.loads(lines[2])  # line 3 = first chained entry
+obj['prev_hash'] = '0' * 64
+lines[2] = json.dumps(obj)
+open('$WAIO_AUDIT_LOG', 'w').write('\n'.join(lines) + '\n')
+"
+assert_eq "I28 result (broken at line 3, the non-genesis chain start)" "broken:3" "$(verify)"
+
+echo "[I29] an unchained (no prev_hash) line inserted AFTER the chain has started is broken, not skipped as legacy"
+fixture_reset "i29"
+write_legacy_prefix 1
+write_n_entries 3 "i29"
+python3 -c "
+import json
+lines = open('$WAIO_AUDIT_LOG').read().splitlines()
+lines.insert(2, json.dumps({'timestamp': '2026-01-01T00:00:00Z', 'event_type': 'legacy_event', 'reason': 'smuggled'}))
+open('$WAIO_AUDIT_LOG', 'w').write('\n'.join(lines) + '\n')
+"
+assert_eq "I29 result (broken at line 3, the smuggled unchained line)" "broken:3" "$(verify)"
+
+echo "[I30] stripping every chained entry, leaving only the legacy prefix, is detected as 'truncated' via the checkpoint"
+fixture_reset "i30"
+write_legacy_prefix 2
+write_n_entries 3 "i30"
+python3 -c "
+lines = open('$WAIO_AUDIT_LOG').read().splitlines()
+open('$WAIO_AUDIT_LOG', 'w').write('\n'.join(lines[:2]) + '\n')
+"
+assert_eq "I30 result" "truncated" "$(verify)"
+
+echo
 echo "=== Regression: the existing recovery-hardening/bypass-detection suite still produces zero spurious integrity violations ==="
 fixture_reset "reg"
 bash -c 'source security/lib.sh; trigger_shutdown "dummy trip for regression check" "regrun" "1" "REGWORKER" "regdest"'
