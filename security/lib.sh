@@ -464,6 +464,12 @@ print(json.dumps({
 #                            tail was replaced, or lines were appended
 #                            outside of audit_log()'s own lock-protected
 #                            path)
+# Legacy prefix (PR #250): leading JSON-object lines with no prev_hash
+# key (written before chaining existed) are skipped and not counted; the
+# first line with prev_hash must be 'genesis'. After that, a line without
+# prev_hash is broken:N. Any line that is not a JSON object is broken:N.
+# The legacy prefix itself is NOT integrity-protected -- edits there are
+# undetectable. See ARCHITECTURE.md "Audit log legacy unchained prefix".
 # This is tamper-EVIDENCE, not tamper-PREVENTION or authentication: an
 # attacker with write access to both the log and the checkpoint can, in
 # principle, recompute a fully self-consistent fake chain from scratch.
@@ -501,27 +507,40 @@ verify_audit_log_integrity() {
   esac
 
   local result="broken:unknown"
-  result="$(python3 -c "
-import hashlib, json, sys
+  result="$(python3 -c "import hashlib, json, sys
 
 log_path, expected_count, expected_hash = sys.argv[1], int(sys.argv[2]), sys.argv[3]
-
 prev_hash = 'genesis'
 count = 0
+chain_started = False
+
 with open(log_path, 'r') as f:
     for lineno, raw in enumerate(f, start=1):
         text = raw.rstrip('\n')
         if not text:
             continue
-        count += 1
         try:
             obj = json.loads(text)
         except Exception:
             print(f'broken:{lineno}')
             sys.exit(0)
+        if not isinstance(obj, dict):
+            print(f'broken:{lineno}')
+            sys.exit(0)
+
+        if not chain_started:
+            if 'prev_hash' not in obj:
+                continue
+            if obj.get('prev_hash') != 'genesis':
+                print(f'broken:{lineno}')
+                sys.exit(0)
+            chain_started = True
+
         if obj.get('prev_hash') != prev_hash:
             print(f'broken:{lineno}')
             sys.exit(0)
+
+        count += 1
         prev_hash = hashlib.sha256(text.encode('utf-8')).hexdigest()
 
 if count < expected_count:
