@@ -16,10 +16,10 @@ import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
-PKG = os.path.join(REPO, "security", "mail_guard_monitor")
-sys.path.insert(0, PKG)
+PKG = os.path.join(REPO, "security", "mail_guard_offline")
+sys.path.append(os.path.join(REPO, "security"))
 sys.path.insert(0, HERE)
-import mgm_lib as L  # noqa: E402
+from mail_guard_offline import mgm_lib as L  # noqa: E402
 import gen_fixtures  # noqa: E402
 
 
@@ -224,33 +224,41 @@ class TestAuditLog(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.d)
 
-    def test_chain_and_tamper(self):
-        log = L.AuditLog(self.p)
-        for i in range(3):
-            log.append({"verdict": "x", "i": i})
+    # v0.1 logs are read-only now (LegacyAuditLog); the writer is the BOZE
+    # store, covered in depth by test_auditstore.py.
+    def _legacy_copy(self):
+        src = os.path.join(PKG, "samples", "legacy-v01-audit-sample.jsonl")
+        shutil.copy(src, self.p)
+        return L.LegacyAuditLog(self.p)
+
+    def test_legacy_chain_and_tamper(self):
+        log = self._legacy_copy()
         self.assertEqual(log.verify(), (True, None))
-        self.assertEqual(oct(os.stat(self.p).st_mode & 0o777), "0o600")
         lines = rt(self.p).splitlines()
-        lines[1] = lines[1].replace('"i": 1', '"i": 9')
+        lines[1] = lines[1].replace('"verdict": "not_assessed"', '"verdict": "review"', 1)
+        self.assertNotEqual(lines[1], rt(self.p).splitlines()[1])
         wt(self.p, "\n".join(lines) + "\n")
         self.assertEqual(log.verify(), (False, 2))
 
-    def test_deleted_line_detected(self):
-        log = L.AuditLog(self.p)
-        for i in range(3):
-            log.append({"i": i})
+    def test_legacy_deleted_line_detected(self):
+        log = self._legacy_copy()
         lines = rt(self.p).splitlines()
-        wt(self.p, "\n".join([lines[0], lines[2]]) + "\n")
+        wt(self.p, "\n".join([lines[0]] + lines[2:]) + "\n")
         self.assertFalse(log.verify()[0])
 
+    def test_legacy_reader_cannot_write(self):
+        self.assertFalse(hasattr(L.LegacyAuditLog, "append"))
+
     def test_secret_scrub(self):
-        log = L.AuditLog(self.p)
-        log.append({"x": "api_key=SUPERSECRETVALUE123",
-                    "k": "-----BEGIN OPENSSH PRIVATE KEY-----"})
-        body = rt(self.p)
+        from mail_guard_offline import auditstore
+        auditstore.append(self.p, {"x": "api_key=SUPERSECRETVALUE123",
+                                   "k": "-----BEGIN OPENSSH PRIVATE KEY-----"})
+        body = rt(self.p + ".reports.jsonl") + rt(self.p)
         self.assertNotIn("SUPERSECRETVALUE123", body)
         self.assertNotIn("BEGIN OPENSSH PRIVATE KEY", body)
-        self.assertTrue(log.verify()[0])
+        self.assertEqual(auditstore.verify(self.p), (True, []))
+        for f in (self.p, self.p + ".reports.jsonl"):
+            self.assertEqual(oct(os.stat(f).st_mode & 0o777), "0o600")
 
     def test_redaction(self):
         raw = rb(os.path.join(FIX, "P01_display_name_spoof.eml"))
@@ -310,7 +318,7 @@ class TestInputSafety(unittest.TestCase):
                           L.sha256_hex(rb(os.path.join(src, n))))
                       for n in os.listdir(src)}
             log = os.path.join(d, "audit.jsonl")
-            p = subprocess.run([sys.executable, "-I", os.path.join(PKG, "mgm.py"), "scan", src,
+            p = subprocess.run([sys.executable, "-I", os.path.join(PKG, "mgo.py"), "scan", src,
                                 "--audit-log", log, "--quiet"], capture_output=True)
             self.assertEqual(p.returncode, 0, p.stderr)
             after = {n: (os.stat(os.path.join(src, n)).st_mtime_ns,
@@ -318,7 +326,7 @@ class TestInputSafety(unittest.TestCase):
                      for n in os.listdir(src)}
             self.assertEqual(before, after)
             # refuse to write the log into the input dir
-            p = subprocess.run([sys.executable, "-I", os.path.join(PKG, "mgm.py"), "scan", src,
+            p = subprocess.run([sys.executable, "-I", os.path.join(PKG, "mgo.py"), "scan", src,
                                 "--audit-log", os.path.join(src, "x.jsonl")], capture_output=True)
             self.assertEqual(p.returncode, 3)
             self.assertFalse(os.path.exists(os.path.join(src, "x.jsonl")))
@@ -350,12 +358,14 @@ class TestCLI(unittest.TestCase):
             log = os.path.join(d, "audit.jsonl")
             cfgp = os.path.join(d, "cfg.json")
             wt(cfgp, json.dumps(CFG))
-            cli = [sys.executable, "-I", os.path.join(PKG, "mgm.py")]
+            cli = [sys.executable, "-I", os.path.join(PKG, "mgo.py")]
             p = subprocess.run(cli + ["scan", FIX, "--audit-log", log, "--config", cfgp],
                                capture_output=True, text=True)
             self.assertEqual(p.returncode, 0, p.stderr)
             self.assertEqual(len(p.stdout.strip().splitlines()), len(EXPECT))
-            recs = L.AuditLog(log).read()
+            from mail_guard_offline import auditstore
+            recs, errs = auditstore.read(log)
+            self.assertEqual(errs, [])
             self.assertEqual(len(recs), len(EXPECT))
             self.assertTrue(all(r["report"]["redacted"] for r in recs))
             p = subprocess.run(cli + ["list", "--audit-log", log], capture_output=True, text=True)
@@ -370,8 +380,8 @@ class TestCLI(unittest.TestCase):
             self.assertIn("audit chain: OK", md)
             p = subprocess.run(cli + ["verify", "--audit-log", log], capture_output=True, text=True)
             self.assertEqual(p.returncode, 0)
-            with open(log, "a") as fh:
-                fh.write('{"seq": 999, "prev": "x", "ts": "", "report": {}, "hash": "y"}\n')
+            with open(log + ".reports.jsonl", "a") as fh:
+                fh.write('{"verdict": "no_issue_detected"}\n')
             p = subprocess.run(cli + ["verify", "--audit-log", log], capture_output=True, text=True)
             self.assertEqual(p.returncode, 2)
             p = subprocess.run(cli + ["scan", "/nonexistent.eml", "--audit-log", log],

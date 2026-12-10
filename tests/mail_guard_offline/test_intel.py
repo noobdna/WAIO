@@ -22,18 +22,18 @@ import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
-PKG = os.path.join(REPO, "security", "mail_guard_monitor")
-sys.path.insert(0, PKG)
-import crypto_prims as C  # noqa: E402
-import dkim  # noqa: E402
-import dmarc  # noqa: E402
-import dnswatch  # noqa: E402
-import intel  # noqa: E402
-import pkiutil  # noqa: E402
-import sigparts  # noqa: E402
-import spf  # noqa: E402
-import transport  # noqa: E402
-from dnsdata import StaticResolver  # noqa: E402
+PKG = os.path.join(REPO, "security", "mail_guard_offline")
+sys.path.append(os.path.join(REPO, "security"))
+from mail_guard_offline import crypto_prims as C  # noqa: E402
+from mail_guard_offline import dkim  # noqa: E402
+from mail_guard_offline import dmarc  # noqa: E402
+from mail_guard_offline import dnswatch  # noqa: E402
+from mail_guard_offline import intel  # noqa: E402
+from mail_guard_offline import pkiutil  # noqa: E402
+from mail_guard_offline import sigparts  # noqa: E402
+from mail_guard_offline import spf  # noqa: E402
+from mail_guard_offline import transport  # noqa: E402
+from mail_guard_offline.dnsdata import StaticResolver  # noqa: E402
 
 _real_socket = socket.socket
 
@@ -623,7 +623,7 @@ class TestTransportDNS(unittest.TestCase):
 
 class TestCLIIntel(unittest.TestCase):
     def cli(self, *args):
-        return subprocess.run([sys.executable, "-I", os.path.join(PKG, "mgm.py")] + list(args),
+        return subprocess.run([sys.executable, "-I", os.path.join(PKG, "mgo.py")] + list(args),
                               capture_output=True, text=True)
 
     def test_scan_with_snapshot_and_dns_commands(self):
@@ -634,9 +634,9 @@ class TestCLIIntel(unittest.TestCase):
             p = self.cli("scan", os.path.join(v, "rfc8463-A3.eml"), "--audit-log", log,
                          "--dns-snapshot", os.path.join(v, "rfc8463-dns.json"))
             self.assertEqual(p.returncode, 0, p.stderr)
-            with open(log) as fh:
-                rec = json.loads(fh.readline())
-            self.assertEqual([x["result"] for x in rec["report"]["details"]["local_auth"]["dkim"]],
+            with open(log + ".reports.jsonl") as fh:      # reports sidecar (BOZE store)
+                rep = json.loads(fh.readline())
+            self.assertEqual([x["result"] for x in rep["details"]["local_auth"]["dkim"]],
                              ["pass", "pass"])
             self.assertEqual(self.cli("verify", "--audit-log", log).returncode, 0)
             weak = os.path.join(d, "weak.json")
@@ -710,7 +710,7 @@ class TestReviewFixesPR243(unittest.TestCase):
         self.assertIn("smime_signer_from_mismatch", ids(r))
 
     def test_R5_helo_literal_is_not_the_peer_ip(self):
-        import mgm_lib
+        from mail_guard_offline import mgm_lib
         p = mgm_lib.parse_received("from [10.0.0.5] (evil.example [198.51.100.7]) by mx.cloudflare.net; "
                                    "Thu, 03 Dec 2026 01:00:05 +0000")
         self.assertEqual((p["ips"][0], p["peer_ips"], p["helo_ip"]), ("198.51.100.7", ["198.51.100.7"], "10.0.0.5"))
@@ -733,7 +733,7 @@ class TestReviewFixesPR243(unittest.TestCase):
         self.assertNotEqual(r["details"]["auth"].get("dmarc"), "pass")
 
     def test_R7_redacted_report_holds_no_mailbox_or_url_path(self):
-        import mgm_lib
+        from mail_guard_offline import mgm_lib
         h = ["From: <>", "To: victim.person@example.org", "Subject: secret subject",
              "Date: Thu, 03 Dec 2026 10:00:00 +0900", "Message-ID: no-at-sign-msgid",
              "X-Originating-IP: [198.51.100.44]", "MIME-Version: 1.0", "Content-Type: text/plain; charset=utf-8"]

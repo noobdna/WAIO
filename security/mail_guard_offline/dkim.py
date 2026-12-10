@@ -13,9 +13,9 @@ import hashlib
 import re
 import time
 
-from crypto_prims import (DERError, b64, ed25519_verify, parse_rsa_public_key,
+from .crypto_prims import (DERError, b64, ed25519_verify, parse_rsa_public_key,
                           rsa_pkcs1v15_verify)
-from dnsdata import DNSTempError
+from .dnsdata import DNSTempError
 
 MIN_RSA_BITS = 1024      # RFC 8301: verifiers MUST NOT accept < 1024
 WEAK_RSA_BITS = 2048     # flag below this
